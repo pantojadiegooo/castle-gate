@@ -1,0 +1,11 @@
+[
+  {
+    "entry_index": 0,
+    "evaluation_id": "EVAL-1788794064070",
+    "commit_sha": "unspecified_sha",
+    "parent_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+    "evidence_sha256": "593f0a9173c44b3199567c930360c089bb02ca5ee4378918c4e3916a1449d949",
+    "timestamp": "2026-09-07T15:14:24.254Z",
+    "entry_hash": "21230c5a27e4631f5c4b25b447436dd2af7b4b1ea9ffd438b5861deb53d562b3"
+  }
+]
