@@ -1024,8 +1024,10 @@ async function runCli(rawArgs) {
       supply_chain_evidence: evidenceData.supply_chain_evidence || null,
       provenance_evidence: evidenceData.provenance_evidence || null,
       attestations: evidenceData.attestations || [],
-      policy_override: policyOverride,
-      commit_sha: args.commit || evidenceData.commit_sha,
+      commit_sha: (args.commit && args.commit !== 'unspecified_sha')
+        || (evidenceData.commit_sha && evidenceData.commit_sha !== 'unspecified_sha' ? evidenceData.commit_sha : null)
+        || (evidenceData.target_system && evidenceData.target_system.commit_sha && evidenceData.target_system.commit_sha !== 'unspecified_sha' ? evidenceData.target_system.commit_sha : null)
+        || (evidenceData.provenance && evidenceData.provenance.commit_sha && evidenceData.provenance.commit_sha !== 'unspecified_sha' ? evidenceData.provenance.commit_sha : null),
       output_dir: args.outputDir
     });
     if (args.jsonOutput) {

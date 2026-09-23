@@ -1210,4 +1210,61 @@ describe('Castle Gate — Phase 3: Provenance, Attestations & Transparency Suite
       } catch (e) {}
     });
   });
+
+  describe('8. Post-GA Hotfix: Exact Commit Binding Suite', () => {
+    it('test_certificate_binds_exact_evaluated_commit: certificate must bind exact evaluated commit and reject unspecified_sha or mismatch', () => {
+      const mockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'commit-bind-test-'));
+      const testCommitSha = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
+
+      // 1. Positive: when commit_sha is provided or resolved, both bound_evidence and release_certificate must match it
+      const scanResult = gate.runNativeScan(mockDir);
+      const execution = gate.executeCastleGate({
+        target_system: { name: 'bind-test-app', environment: 'production', source_dir: mockDir },
+        gate_level: 'C1',
+        commit_sha: testCommitSha,
+        raw_evidence: scanResult.raw_evidence,
+        gate_evidence: scanResult.gate_evidence,
+        detailed_findings: scanResult.detailed_findings
+      });
+
+      assert.ok(execution.release_certificate, 'Release certificate must be issued on clean pass');
+      assert.strictEqual(execution.bound_evidence.target_system.commit_sha, testCommitSha, 'Bound evidence must have exact commit SHA');
+      assert.strictEqual(execution.release_certificate.target_system.commit_sha, testCommitSha, 'Certificate must have exact commit SHA');
+      assert.strictEqual(
+        execution.release_certificate.target_system.commit_sha,
+        execution.bound_evidence.target_system.commit_sha,
+        'Certificate commit_sha must match bound_evidence commit_sha exactly'
+      );
+      assert.notStrictEqual(execution.release_certificate.target_system.commit_sha, 'unspecified_sha', 'Certificate must NOT contain unspecified_sha');
+      assert.notStrictEqual(execution.release_certificate.target_system.commit_sha, 'UNSPECIFIED_COMMIT', 'Certificate must NOT contain UNSPECIFIED_COMMIT');
+
+      // 2. Offline cryptographic verification must assert this commit successfully
+      const certPath = path.join(mockDir, 'release-certificate.json');
+      fs.writeFileSync(certPath, JSON.stringify(execution.release_certificate, null, 2), 'utf8');
+
+      const verifyValid = gate.verifyAssuranceArtifact({
+        artifactPath: certPath,
+        expectedCommit: testCommitSha
+      });
+      assert.strictEqual(verifyValid.status, 'VALID', 'Certificate verification with matching expectedCommit must be VALID');
+      assert.strictEqual(verifyValid.metadata.commit_sha, testCommitSha);
+
+      // 3. Negative test: asserting any different commit must fail-closed as INVALID
+      const verifyTampered = gate.verifyAssuranceArtifact({
+        artifactPath: certPath,
+        expectedCommit: 'ffffffffffffffffffffffffffffffffffffffff'
+      });
+      assert.strictEqual(verifyTampered.status, 'INVALID', 'Certificate verification with mismatching commit must fail-closed as INVALID');
+      assert.ok(
+        verifyTampered.details.some(d => d.includes('Commit SHA mismatch')),
+        'Verification diagnostics must report Commit SHA mismatch'
+      );
+
+      // Cleanup
+      try {
+        fs.rmSync(mockDir, { recursive: true, force: true });
+      } catch (e) {}
+    });
+  });
 });
+

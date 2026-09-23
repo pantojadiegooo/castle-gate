@@ -28,8 +28,10 @@ function createEvidencePackage(params) {
   const provenanceEvidence = params.provenance_evidence || null;
   const attestations = Array.isArray(params.attestations) ? params.attestations : [];
 
+  const explicitCommit = (params.commit_sha && params.commit_sha !== 'unspecified_sha' && params.commit_sha !== 'UNSPECIFIED_COMMIT') ? params.commit_sha : null;
+
   const gitInfo = resolveGitProvenance(params.source_dir || '.', {
-    commit_sha: params.commit_sha
+    commit_sha: explicitCommit
   });
 
   const canonicalPayload = canonicalize({
@@ -53,7 +55,7 @@ function createEvidencePackage(params) {
       environment: params.environment || 'evaluation',
       collected_by: params.collected_by || 'automated_agent',
       source_repo: params.source_repo || gitInfo.repository_url || 'unspecified_repo',
-      commit_sha: params.commit_sha || gitInfo.commit_sha || 'unspecified_sha',
+      commit_sha: explicitCommit || gitInfo.commit_sha || 'unspecified_sha',
       git_tree_hash: gitInfo.git_tree_hash,
       timestamp: timestamp,
       payload_sha256: checksum

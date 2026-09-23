@@ -66,7 +66,7 @@ function computeDirectoryTreeHash(dirPath, ignoredDirs = new Set(['node_modules'
  * @returns {Object} Git provenance metadata
  */
 function resolveGitProvenance(targetDir, overrides = {}) {
-  let commitSha = overrides.commit_sha || null;
+  let commitSha = (overrides.commit_sha && overrides.commit_sha !== 'unspecified_sha' && overrides.commit_sha !== 'UNSPECIFIED_COMMIT') ? overrides.commit_sha : null;
   let treeHash = overrides.git_tree_hash || null;
   let repoUrl = overrides.repository_url || null;
   let branch = null;

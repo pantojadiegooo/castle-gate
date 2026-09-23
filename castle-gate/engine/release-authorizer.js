@@ -64,7 +64,13 @@ function generateReleaseCertificate(params) {
   const timestamp = new Date().toISOString();
   const evaluationId = (cqs_evaluation_result && cqs_evaluation_result.evaluation_id) || (gate_decision.versioning && gate_decision.versioning.evaluation_id) || 'UNSPECIFIED_EVAL';
   const releaseId = `REL-CERT-${gate_decision.gate_level}-${Date.now()}`;
-  const commit = commit_sha || (evidence_package && evidence_package.provenance && evidence_package.provenance.commit_sha) || 'UNSPECIFIED_COMMIT';
+  const commit = (commit_sha && commit_sha !== 'unspecified_sha' && commit_sha !== 'UNSPECIFIED_COMMIT')
+    ? commit_sha
+    : ((target_system && target_system.commit_sha && target_system.commit_sha !== 'unspecified_sha' && target_system.commit_sha !== 'UNSPECIFIED_COMMIT')
+      ? target_system.commit_sha
+      : ((evidence_package && evidence_package.provenance && evidence_package.provenance.commit_sha && evidence_package.provenance.commit_sha !== 'unspecified_sha')
+        ? evidence_package.provenance.commit_sha
+        : 'UNSPECIFIED_COMMIT'));
   const evidenceHash = (evidence_package && evidence_package.provenance && evidence_package.provenance.payload_sha256) || (evidence_package && evidence_package.integrity && evidence_package.integrity.payload_sha256) || 'DIRECT_EVALUATION';
   const nonce = (evidence_package && evidence_package.nonce) || crypto.randomBytes(16).toString('hex');
 

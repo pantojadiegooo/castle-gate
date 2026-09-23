@@ -156,6 +156,12 @@ function executeCastleGate(params) {
   }
 
   // Step 3: Create Baseline Evidence Package with Provenance
+  const explicitCommit = (commit_sha && commit_sha !== 'unspecified_sha' && commit_sha !== 'UNSPECIFIED_COMMIT')
+    ? commit_sha
+    : ((target_system && target_system.commit_sha && target_system.commit_sha !== 'unspecified_sha' && target_system.commit_sha !== 'UNSPECIFIED_COMMIT')
+      ? target_system.commit_sha
+      : null);
+
   const evidencePackage = createEvidencePackage({
     project_id: target_system ? target_system.name : 'unspecified_project',
     environment: target_system ? target_system.environment : 'evaluation',
@@ -166,16 +172,25 @@ function executeCastleGate(params) {
     provenance_evidence: params.provenance_evidence || null,
     attestations: params.attestations || [],
     collected_by: auditor ? auditor.name : 'automated_collector',
-    commit_sha: commit_sha || (target_system && target_system.commit_sha) || 'unspecified_sha',
+    commit_sha: explicitCommit,
     source_dir: target_system ? target_system.source_dir : '.'
   });
 
-  const evalId = params.evaluation_id || (commit_sha ? `EVAL-${commit_sha.substring(0, 16)}` : (target_system && target_system.commit_sha ? `EVAL-${target_system.commit_sha.substring(0, 16)}` : `EVAL-${Date.now()}`));
+  const resolvedCommitSha = explicitCommit
+    || (evidencePackage.provenance && evidencePackage.provenance.commit_sha && evidencePackage.provenance.commit_sha !== 'unspecified_sha'
+      ? evidencePackage.provenance.commit_sha
+      : null);
+
+  if (target_system && (!target_system.commit_sha || target_system.commit_sha === 'unspecified_sha') && resolvedCommitSha) {
+    target_system.commit_sha = resolvedCommitSha;
+  }
+
+  const evalId = params.evaluation_id || (resolvedCommitSha ? `EVAL-${resolvedCommitSha.substring(0, 16)}` : `EVAL-${Date.now()}`);
 
   // Step 4: Execute Frozen CQS v1.1 Evaluator
   const cqsResult = cqs.evaluateCqs({
     evaluation_id: evalId,
-    target_system: target_system || { name: 'Target System', environment: 'evaluation' },
+    target_system: target_system || { name: 'Target System', environment: 'evaluation', commit_sha: resolvedCommitSha },
     auditor: auditor || { name: 'Automated Collector', organization: 'Grupo Castillo' },
     evidence: { controls: effectiveRawEvidence },
     gate_evidence: gate_evidence || {}
@@ -242,7 +257,7 @@ function executeCastleGate(params) {
   let complianceHtml = null;
   try {
     complianceHtml = generateComplianceReportHtml({
-      target_system: target_system || { name: 'Target System', environment: 'production', commit_sha },
+      target_system: target_system || { name: 'Target System', environment: 'production', commit_sha: resolvedCommitSha },
       cqs_summary: cqsResult.summary,
       domains: cqsResult.domains,
       gate_decision: gateDecision,
@@ -269,7 +284,7 @@ function executeCastleGate(params) {
       sbom_cyclonedx_sha256: sbomSha256
     },
     private_key_pem: private_key_pem,
-    commit_sha: commit_sha,
+    commit_sha: resolvedCommitSha,
     source_dir: targetDir
   });
 
@@ -282,7 +297,7 @@ function executeCastleGate(params) {
       cqs_evaluation_result: cqsResult,
       evidence_package: evidencePackage,
       target_system: target_system,
-      commit_sha: commit_sha,
+      commit_sha: resolvedCommitSha,
       audit_trail_reference: auditRecord.audit_record_id,
       applied_waivers: activeAppliedWaivers,
       previous_evaluation: effectivePreviousEval,
