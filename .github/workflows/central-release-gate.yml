@@ -1,0 +1,86 @@
+name: Castle Gate Central — producción C4
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+permissions:
+  contents: read
+concurrency:
+  group: castle-gate-central-servicios-castillo
+  cancel-in-progress: false
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      targets: ${{ steps.target.outputs.targets }}
+      has_targets: ${{ steps.target.outputs.has_targets }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - id: target
+        env:
+          CASTLE_GATE_APP_ID: ${{ vars.CASTLE_GATE_APP_ID }}
+          CASTLE_GATE_APP_PRIVATE_KEY: ${{ secrets.CASTLE_GATE_APP_PRIVATE_KEY }}
+        run: node ci/release-bridge.cjs discover
+  validate:
+    needs: discover
+    if: needs.discover.outputs.has_targets == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        sha: ${{ fromJSON(needs.discover.outputs.targets) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - run: npm ci --ignore-scripts
+      - run: node --test ci/release-bridge.test.cjs
+      - name: Validate exact source with private Castle Gate
+        env:
+          TARGET_SHA: ${{ matrix.sha }}
+        run: node ci/release-bridge.cjs validate "$TARGET_SHA"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: gate-${{ matrix.sha }}
+          path: ci-result/
+          if-no-files-found: warn
+          retention-days: 14
+  publish:
+    needs: [discover, validate]
+    if: always() && needs.discover.result == 'success' && needs.discover.outputs.has_targets == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        sha: ${{ fromJSON(needs.discover.outputs.targets) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        continue-on-error: true
+        with:
+          name: gate-${{ matrix.sha }}
+          path: ci-result
+      - name: Report authoritative check (absence of evidence means failure)
+        env:
+          TARGET_SHA: ${{ matrix.sha }}
+          CASTLE_GATE_APP_ID: ${{ vars.CASTLE_GATE_APP_ID }}
+          CASTLE_GATE_APP_PRIVATE_KEY: ${{ secrets.CASTLE_GATE_APP_PRIVATE_KEY }}
+        run: node ci/release-bridge.cjs publish "$TARGET_SHA"
