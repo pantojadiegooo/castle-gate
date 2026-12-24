@@ -16,4 +16,7 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 22
-      - run: node --test ci/release-bridge.test.cjs
+      - run: npm ci --ignore-scripts --no-audit
+      - run: npm audit --audit-level=high
+      - run: node --test ci/*.test.cjs
+      - run: npm test

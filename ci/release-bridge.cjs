@@ -1,4 +1,5 @@
 'use strict';
+const {approved,current}=require('./authorization.cjs');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -84,10 +85,14 @@ async function discover() {
     const prs = await api('/repos/'+REPO+'/pulls?state=open&base=main&per_page=100',token);
     if (!Array.isArray(prs) || prs.length === 100) throw new Error('PR discovery incomplete; manual intervention required');
     const shas = candidateShas(main.commit.sha,prs);
+    const requested=process.env.APPROVED_SHA;
+    if (requested && (!shas.includes(requested) || !approved(requested,process.env)))
+      throw new Error('Approval requires a current candidate, owner account and fresh manual run');
     const targets = [];
     for (const sha of shas) {
+      if (requested && requested!==sha) continue;
       const checks = await api('/repos/'+REPO+'/commits/'+sha+'/check-runs?check_name='+encodeURIComponent(NAME)+'&app_id='+process.env.CASTLE_GATE_APP_ID+'&filter=latest',token);
-      const same = checks.check_runs?.some(c => c.external_id === version()+':'+sha && c.status === 'completed');
+      const same = current(checks.check_runs?.[0],sha,version(),process.env.CASTLE_GATE_APP_ID);
       if (!same || process.env.GITHUB_EVENT_NAME === 'workflow_dispatch') targets.push(sha);
     }
     fs.appendFileSync(process.env.GITHUB_OUTPUT, 'targets='+JSON.stringify(targets)+'\nhas_targets='+String(targets.length>0)+'\n');
@@ -119,6 +124,15 @@ function validate(sha) {
       if(!fs.statSync(path.join(target,file)).isFile()) throw new Error('Missing npm manifest or lockfile');
       fs.copyFileSync(path.join(target,file),path.join(auditDir,file));
     }
+    const baseline=path.join(temp,'previous.json');
+    const rootCommit=run('git',['-C',target,'rev-list','--parents','-n','1','HEAD'])===sha;
+    fs.writeFileSync(baseline,rootCommit ? '{"lockfileVersion":3,"packages":{"":{}}}' :
+      run('git',['-C',target,'show','HEAD^1:package-lock.json']));
+    run(process.execPath,[path.join(ROOT,'ci','inventory.cjs'),baseline,path.join(auditDir,'package-lock.json'),
+      path.join(evidence,'dependency-delta.json')]);
+    const delta=JSON.parse(fs.readFileSync(path.join(evidence,'dependency-delta.json'),'utf8'));
+    if(delta.counts.missingIntegrity || delta.counts.sameVersionIntegrityChanged)
+      throw new Error('Package integrity absent or changed without a version change');
     const audit=spawnSync('npm',['audit','--json','--package-lock-only','--audit-level=high','--include=dev','--include=optional','--include=peer','--ignore-scripts','--registry=https://registry.npmjs.org',...auditConfig(auditDir)],{cwd:auditDir,encoding:'utf8',timeout:120000,maxBuffer:16*1024*1024});
     let auditJson;
     try {auditJson=JSON.parse(audit.stdout || '')} catch {}
@@ -153,6 +167,12 @@ function validate(sha) {
     if(result.reason==='Validation not completed') result.reason=String(err.message).slice(0,200);
   } finally {
     fs.rmSync(temp,{recursive:true,force:true});
+    if(process.env.GITHUB_STEP_SUMMARY) {
+      const counts=result.dependencyAudit;
+      fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,
+        '### C4 · '+sha+'\n\nMotor y auditoría: **'+result.conclusion+'**  \nCríticas: '+(counts?.critical??'sin datos')+
+        ' · Altas: '+(counts?.high??'sin datos')+'\n');
+    }
     fs.writeFileSync(path.join(evidence,'result.json'),JSON.stringify(result,null,2));
   }
   console.log(result.conclusion==='success'?'CENTRAL C4 PASSED':'CENTRAL C4 BLOCKED: '+result.reason);
@@ -180,10 +200,11 @@ function verifyEvidence(dir,sha,core) {
 }
 async function publish(sha) {
   validateSha(sha); const core=version();
-  const pass=process.env.DOWNLOAD_OUTCOME==='success' && verifyEvidence(path.join(process.cwd(),'ci-result'),sha,core);
+  const valid=process.env.DOWNLOAD_OUTCOME==='success' && verifyEvidence(path.join(process.cwd(),'ci-result'),sha,core);
+  const pass=valid && approved(sha,process.env);
   const token=await appToken(true);
   try {
-    const safeReason=pass?'Central C4 and independently verified commit-bound certificate passed.':'Central C4 rejected the release or required evidence is absent. Consult the private Castle Gate workflow.';
+    const safeReason=valid && !pass?'C4 requires explicit owner approval for this exact commit.':pass?'Central C4 and independently verified commit-bound certificate passed.':'Central C4 rejected the release or required evidence is absent. Consult the private Castle Gate workflow.';
     const check=await api('/repos/'+REPO+'/check-runs',token,'POST',{
       name:NAME,head_sha:sha,status:'completed',conclusion:pass?'success':'failure',
       external_id:core+':'+sha,details_url:'https://github.com/pantojadiegooo/castle-gate/actions/runs/'+process.env.GITHUB_RUN_ID,
