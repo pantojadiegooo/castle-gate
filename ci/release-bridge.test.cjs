@@ -17,11 +17,61 @@ test('only exact C4 certificate with production scope, cleared breakers and sign
   assert.equal(certificateVerdict({...cert,integrity:{}},a),false);
 });
 test('check report rejects stale SHA, stale engine version, missing audit and missing certificate',()=>{
-  const r={schema:1,commit:a,core:b,policy:'C4',conclusion:'success',certificateDigest:'a'.repeat(64),dependencyAudit:{critical:0,high:0}};
+  process.env.GITHUB_RUN_ID='123';
+  process.env.GITHUB_RUN_ATTEMPT='2';
+  const r={schema:2,run:'123',attempt:'2',commit:a,core:b,policy:'C4',conclusion:'success',certificateDigest:'a'.repeat(64),dependencyAudit:{critical:0,high:0}};
   assert.equal(reportVerdict(r,a,b),true);
-  for(const x of [undefined,{...r,core:c},{...r,commit:c},{...r,policy:'C1'},{...r,certificateDigest:null},{...r,dependencyAudit:{}},{...r,conclusion:'failure'}]) assert.equal(Boolean(reportVerdict(x,a,b)),false);
+  for(const x of [undefined,{...r,run:'122'},{...r,attempt:'1'},{...r,core:c},{...r,commit:c},{...r,policy:'C1'},{...r,certificateDigest:null},{...r,dependencyAudit:{}},{...r,conclusion:'failure'}]) assert.equal(Boolean(reportVerdict(x,a,b)),false);
 });
 test('discover exact main, open PR head and merge only; reject invalid SHA',()=>{
   assert.deepEqual(candidateShas(a,[{state:'open',base:{ref:'main'},head:{sha:b},merge_commit_sha:c},{state:'closed',base:{ref:'main'},head:{sha:'d'.repeat(40)}}]),[a,b,c]);
   assert.throws(()=>candidateShas('bad',[]));
+});
+
+const fs=require('node:fs');
+const path=require('node:path');
+const {auditConfig,verifyEvidence}=require('./release-bridge.cjs');
+function temporary(t) {
+  const dir=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'bridge-test-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  return dir;
+}
+test('npm can load isolated user and global configurations offline',t=>{
+  const dir=temporary(t);
+  const flags=auditConfig(dir);
+  const output=require('node:child_process').execFileSync('npm',['config','get','userconfig',...flags,'--offline'],{cwd:dir,encoding:'utf8'});
+  assert.equal(output.trim(),path.join(dir,'userconfig.npmrc'));
+});
+test('publication requires matching signed C4 evidence from this attempt',t=>{
+  process.env.GITHUB_RUN_ID='123';
+  process.env.GITHUB_RUN_ATTEMPT='2';
+  const dir=temporary(t);
+  const {privateKey,publicKey}=require('node:crypto').generateKeyPairSync('ed25519');
+  const {generateReleaseCertificate,exportReleaseCertificateToFile}=require('../castle-gate/engine/release-authorizer');
+  const cert=generateReleaseCertificate({
+    gate_decision:{gate_state:'PASSED',gate_level:'C4',gate_level_name:'Production',decision_id:'test'},
+    cqs_evaluation_result:{gate_breakers:{status:'CLEARED'}},
+    target_system:{name:'pantojadiegooo/servicios-castillo',environment:'production'},
+    commit_sha:a,private_key_pem:privateKey.export({type:'pkcs8',format:'pem'})
+  });
+  const report={schema:2,run:'123',attempt:'2',commit:a,core:b,policy:'C4',conclusion:'success',
+    certificateDigest:cert.integrity.certificate_digest,dependencyAudit:{critical:0,high:0}};
+  fs.writeFileSync(path.join(dir,'result.json'),JSON.stringify(report));
+  assert.equal(verifyEvidence(dir,a,b),false);
+  const out=path.join(dir,'castle');
+  exportReleaseCertificateToFile(cert,out);
+  fs.writeFileSync(path.join(dir,'run-public-key.pem'),publicKey.export({type:'spki',format:'pem'}));
+  assert.equal(verifyEvidence(dir,a,b),true);
+  cert.certificate_id='changed';
+  exportReleaseCertificateToFile(cert,out);
+  assert.equal(verifyEvidence(dir,a,b),false);
+});
+
+test('an unreadable repository cannot pass the history control',t=>{
+  const {GitHistoryProbe}=require('../castle-gate/analyzers/git-history-probe');
+  const dir=temporary(t);
+  fs.mkdirSync(path.join(dir,'.git'));
+  const probe=new GitHistoryProbe();
+  assert.equal(probe.analyze(dir).controls['SEC-05.1'].status,'FAIL');
+  assert.throws(()=>probe.analyze(dir,{maxCommits:-1}),/Invalid history limit/);
 });

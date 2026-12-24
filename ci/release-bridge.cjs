@@ -13,6 +13,14 @@ const validateSha = x => { if (!isSha(x)) throw new Error('Invalid commit SHA');
 const version = () => validateSha(process.env.GITHUB_SHA);
 const apiRoot = 'https://api.github.com';
 
+function auditConfig(dir) {
+  return ['userconfig','globalconfig'].map(name => {
+    const file=path.join(dir,name+'.npmrc');
+    fs.writeFileSync(file,'',{flag:'wx',mode:0o600});
+    return '--'+name+'='+file;
+  });
+}
+
 function auditVerdict(report) {
   const m = report && report.metadata && report.metadata.vulnerabilities;
   if (report?.error || !m || !['critical','high','moderate','low','info','total'].every(k => Number.isSafeInteger(m[k]) && m[k] >= 0))
@@ -41,21 +49,21 @@ function appJwt() {
 }
 async function api(endpoint, token, method='GET', body) {
   const r = await fetch(apiRoot + endpoint, {
-    method, headers: { Accept:'application/vnd.github+json', Authorization:'Bearer '+token,
+    method, redirect:'error', headers: { Accept:'application/vnd.github+json', Authorization:'Bearer '+token,
       'X-GitHub-Api-Version':'2022-11-28', 'Content-Type':'application/json',
       'User-Agent':'Castle-Gate-Central' },
     body: body === undefined ? undefined : JSON.stringify(body),
     signal: AbortSignal.timeout(20000)
   });
   if (!r.ok) throw new Error('GitHub API rejected '+method+' '+endpoint+' (HTTP '+r.status+')');
-  return r.json();
+  return r.status === 204 ? null : r.json();
 }
-async function appToken() {
+async function appToken(write=false) {
   const jwt = appJwt();
   const inst = await api('/repos/'+REPO+'/installation', jwt);
   const token = await api('/app/installations/'+inst.id+'/access_tokens', jwt, 'POST', {
     repositories:[REPO.split('/')[1]],
-    permissions:{checks:'write',contents:'read',pull_requests:'read'}
+    permissions:{checks:write?'write':'read',contents:'read',...(write?{}:{pull_requests:'read'})}
   });
   if (!token.token) throw new Error('App installation token not issued');
   return token.token;
@@ -71,18 +79,20 @@ function candidateShas(main, prs) {
 }
 async function discover() {
   const token = await appToken();
-  const main = await api('/repos/'+REPO+'/branches/main',token);
-  const prs = await api('/repos/'+REPO+'/pulls?state=open&base=main&per_page=100',token);
-  if (!Array.isArray(prs) || prs.length === 100) throw new Error('PR discovery incomplete; manual intervention required');
-  const shas = candidateShas(main.commit.sha,prs);
-  const targets = [];
-  for (const sha of shas) {
-    const checks = await api('/repos/'+REPO+'/commits/'+sha+'/check-runs?check_name='+encodeURIComponent(NAME)+'&app_id='+process.env.CASTLE_GATE_APP_ID+'&filter=latest',token);
-    const same = checks.check_runs?.some(c => c.external_id === version()+':'+sha && c.status === 'completed');
-    if (!same || process.env.GITHUB_EVENT_NAME === 'workflow_dispatch') targets.push(sha);
-  }
-  fs.appendFileSync(process.env.GITHUB_OUTPUT, 'targets='+JSON.stringify(targets)+'\nhas_targets='+String(targets.length>0)+'\n');
-  console.log('Central C4 checks to evaluate:', targets.length);
+  try {
+    const main = await api('/repos/'+REPO+'/branches/main',token);
+    const prs = await api('/repos/'+REPO+'/pulls?state=open&base=main&per_page=100',token);
+    if (!Array.isArray(prs) || prs.length === 100) throw new Error('PR discovery incomplete; manual intervention required');
+    const shas = candidateShas(main.commit.sha,prs);
+    const targets = [];
+    for (const sha of shas) {
+      const checks = await api('/repos/'+REPO+'/commits/'+sha+'/check-runs?check_name='+encodeURIComponent(NAME)+'&app_id='+process.env.CASTLE_GATE_APP_ID+'&filter=latest',token);
+      const same = checks.check_runs?.some(c => c.external_id === version()+':'+sha && c.status === 'completed');
+      if (!same || process.env.GITHUB_EVENT_NAME === 'workflow_dispatch') targets.push(sha);
+    }
+    fs.appendFileSync(process.env.GITHUB_OUTPUT, 'targets='+JSON.stringify(targets)+'\nhas_targets='+String(targets.length>0)+'\n');
+    console.log('Central C4 checks to evaluate:', targets.length);
+  } finally { await api('/installation/token',token,'DELETE'); }
 }
 function run(cmd,args,options={}) {
   const r=spawnSync(cmd,args,{encoding:'utf8',maxBuffer:16*1024*1024,timeout:120000,...options});
@@ -93,13 +103,13 @@ function validate(sha) {
   validateSha(sha);
   const evidence=path.join(process.cwd(),'ci-result');
   fs.mkdirSync(evidence,{recursive:true});
-  const result={schema:1,commit:sha,core:version(),policy:'C4',conclusion:'failure',reason:'Validation not completed'};
+  const result={schema:2,run:process.env.GITHUB_RUN_ID,attempt:process.env.GITHUB_RUN_ATTEMPT,commit:sha,core:version(),policy:'C4',conclusion:'failure',reason:'Validation not completed'};
   const temp=fs.mkdtempSync(path.join(os.tmpdir(),'castle-central-'));
   const target=path.join(temp,'source');
   fs.mkdirSync(target);
   try {
     run('git',['init','-q',target]);
-    run('git',['-C',target,'-c','core.hooksPath=/dev/null','-c','protocol.file.allow=never','fetch','--no-tags','--depth=1','https://github.com/'+REPO+'.git',sha]);
+    run('git',['-C',target,'-c','core.hooksPath=/dev/null','-c','protocol.file.allow=never','fetch','--no-tags','--depth=101','https://github.com/'+REPO+'.git',sha]);
     run('git',['-C',target,'-c','core.hooksPath=/dev/null','checkout','-q','--detach','FETCH_HEAD']);
     if(run('git',['-C',target,'rev-parse','HEAD'])!==sha) throw new Error('Source identity mismatch');
     if (/^(120000|160000) /m.test(run('git',['-C',target,'ls-tree','-r','HEAD']))) throw new Error('Symlinks and submodules require separate review');
@@ -109,7 +119,7 @@ function validate(sha) {
       if(!fs.statSync(path.join(target,file)).isFile()) throw new Error('Missing npm manifest or lockfile');
       fs.copyFileSync(path.join(target,file),path.join(auditDir,file));
     }
-    const audit=spawnSync('npm',['audit','--json','--package-lock-only','--audit-level=high','--include=dev','--include=optional','--include=peer','--ignore-scripts','--registry=https://registry.npmjs.org','--userconfig=/dev/null','--globalconfig=/dev/null'],{cwd:auditDir,encoding:'utf8',timeout:120000,maxBuffer:16*1024*1024});
+    const audit=spawnSync('npm',['audit','--json','--package-lock-only','--audit-level=high','--include=dev','--include=optional','--include=peer','--ignore-scripts','--registry=https://registry.npmjs.org',...auditConfig(auditDir)],{cwd:auditDir,encoding:'utf8',timeout:120000,maxBuffer:16*1024*1024});
     let auditJson;
     try {auditJson=JSON.parse(audit.stdout || '')} catch {}
     const av=auditVerdict(auditJson);
@@ -125,7 +135,11 @@ function validate(sha) {
     const artifacts=path.join(evidence,'castle');
     const output=spawnSync(process.execPath,[path.join(ROOT,'bin','castle-gate.js'),'scan','--dir',target,'--level','C4','--env','production','--project',REPO,'--commit',sha,'--config',config,'--key',priv,'--output-dir',artifacts],{cwd:ROOT,encoding:'utf8',timeout:480000,maxBuffer:16*1024*1024});
     fs.writeFileSync(path.join(evidence,'engine-summary.log'),(output.stdout||'')+'\n'+(output.stderr||''));
-    if(output.error || output.signal || output.status!==0) throw new Error('Canonical C4 engine did not authorize this release');
+    if(output.error || output.signal || output.status!==0) {
+      const reason='Canonical C4 engine did not authorize this release';
+      result.reason=auditPassed ? reason : result.reason+' / '+reason;
+      throw new Error(reason);
+    }
     const certPath=path.join(artifacts,'release-certificate.json');
     const cert=JSON.parse(fs.readFileSync(certPath,'utf8'));
     if(!certificateVerdict(cert,sha)) throw new Error('Missing signed C4 authorization for exact commit');
@@ -138,31 +152,49 @@ function validate(sha) {
   } catch(err) {
     if(result.reason==='Validation not completed') result.reason=String(err.message).slice(0,200);
   } finally {
+    fs.rmSync(temp,{recursive:true,force:true});
     fs.writeFileSync(path.join(evidence,'result.json'),JSON.stringify(result,null,2));
   }
   console.log(result.conclusion==='success'?'CENTRAL C4 PASSED':'CENTRAL C4 BLOCKED: '+result.reason);
   return result.conclusion==='success'?0:1;
 }
 function reportVerdict(r,sha,core) {
-  return r?.schema===1 && r.commit===sha && r.core===core && r.policy==='C4' && r.conclusion==='success' &&
+  return isSha(sha) && isSha(core) && r?.schema===2 &&
+    typeof r.run==='string' && /^[1-9]\d*$/.test(r.run) && r.run===process.env.GITHUB_RUN_ID &&
+    typeof r.attempt==='string' && /^[1-9]\d*$/.test(r.attempt) && r.attempt===process.env.GITHUB_RUN_ATTEMPT &&
+    typeof r.certificateDigest==='string' && r.commit===sha && r.core===core && r.policy==='C4' && r.conclusion==='success' &&
     /^[a-f0-9]{64}$/.test(r.certificateDigest||'') && r.dependencyAudit?.critical===0 && r.dependencyAudit?.high===0;
+}
+function verifyEvidence(dir,sha,core) {
+  try {
+    const report=JSON.parse(fs.readFileSync(path.join(dir,'result.json'),'utf8'));
+    if (!reportVerdict(report,sha,core)) return false;
+    const file=path.join(dir,'castle','release-certificate.json');
+    const cert=JSON.parse(fs.readFileSync(file,'utf8'));
+    if (!certificateVerdict(cert,sha) || cert.integrity.certificate_digest!==report.certificateDigest) return false;
+    // Never pass GitHub credentials to the independent verifier.
+    run(process.execPath,[path.join(ROOT,'bin','castle-verify.js'),'--cert',file,
+      '--key',path.join(dir,'run-public-key.pem'),'--commit',sha],{env:{}});
+    return true;
+  } catch { return false; }
 }
 async function publish(sha) {
   validateSha(sha); const core=version();
-  let r; try {r=JSON.parse(fs.readFileSync(path.join(process.cwd(),'ci-result','result.json'),'utf8'))} catch {}
-  const pass=reportVerdict(r,sha,core);
-  const token=await appToken();
-  const safeReason=pass?'Central C4 and independently verified commit-bound certificate passed.':'Central C4 rejected the release or required evidence is absent. Consult the private Castle Gate workflow.';
-  const check=await api('/repos/'+REPO+'/check-runs',token,'POST',{
-    name:NAME,head_sha:sha,status:'completed',conclusion:pass?'success':'failure',
-    external_id:core+':'+sha,details_url:'https://github.com/pantojadiegooo/castle-gate/actions/runs/'+process.env.GITHUB_RUN_ID,
-    output:{title:pass?'C4: PASSED':'C4: BLOCKED',summary:safeReason}
-  });
-  if(!check.id || check.head_sha!==sha || check.conclusion!==(pass?'success':'failure')) throw new Error('Check publication did not verify');
-  console.log('Published trusted check',check.id,check.conclusion);
-  return pass?0:1;
+  const pass=process.env.DOWNLOAD_OUTCOME==='success' && verifyEvidence(path.join(process.cwd(),'ci-result'),sha,core);
+  const token=await appToken(true);
+  try {
+    const safeReason=pass?'Central C4 and independently verified commit-bound certificate passed.':'Central C4 rejected the release or required evidence is absent. Consult the private Castle Gate workflow.';
+    const check=await api('/repos/'+REPO+'/check-runs',token,'POST',{
+      name:NAME,head_sha:sha,status:'completed',conclusion:pass?'success':'failure',
+      external_id:core+':'+sha,details_url:'https://github.com/pantojadiegooo/castle-gate/actions/runs/'+process.env.GITHUB_RUN_ID,
+      output:{title:pass?'C4: PASSED':'C4: BLOCKED',summary:safeReason}
+    });
+    if(!check.id || check.name!==NAME || String(check.app?.id)!==process.env.CASTLE_GATE_APP_ID || check.external_id!==core+":"+sha || check.head_sha!==sha || check.conclusion!==(pass?'success':'failure')) throw new Error('Check publication did not verify');
+    console.log('Published trusted check',check.id,check.conclusion);
+    return pass?0:1;
+  } finally { await api('/installation/token',token,'DELETE'); }
 }
-module.exports={auditVerdict,certificateVerdict,candidateShas,reportVerdict,isSha};
+module.exports={auditConfig,verifyEvidence,auditVerdict,certificateVerdict,candidateShas,reportVerdict,isSha};
 if(require.main===module) {
   (async()=>{
     const [cmd,sha]=process.argv.slice(2);

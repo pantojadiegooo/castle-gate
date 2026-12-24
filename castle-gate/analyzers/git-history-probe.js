@@ -8,7 +8,7 @@
 'use strict';
 
 const fs = require('fs');
-const { execSync } = require('child_process');
+const { execFileSync } = require('child_process');
 const path = require('path');
 const { BaseAnalyzer } = require('./base-analyzer');
 const { SECRET_PATTERNS } = require('./security-probe');
@@ -34,7 +34,8 @@ class GitHistoryProbe extends BaseAnalyzer {
     };
 
     let commitsScanned = 0;
-    const maxCommits = options.maxCommits || 100;
+    const maxCommits = options.maxCommits ?? 100;
+    if (!Number.isSafeInteger(maxCommits) || maxCommits < 1) throw new Error('Invalid history limit');
     const resolvedDir = path.resolve(targetDir);
 
     if (options.skipGitHistory) {
@@ -56,12 +57,12 @@ class GitHistoryProbe extends BaseAnalyzer {
     let isGitRepo = false;
     let gitLogOutput = '';
 
+    const hasDirectGit = fs.existsSync(path.join(resolvedDir, '.git'));
     try {
-      const hasDirectGit = fs.existsSync(path.join(resolvedDir, '.git'));
       if (!hasDirectGit && !options.enableGitHistory) {
         isGitRepo = false;
       } else {
-        const checkGit = execSync('git rev-parse --is-inside-work-tree', {
+        const checkGit = execFileSync('git', ['rev-parse', '--is-inside-work-tree'], {
           cwd: resolvedDir,
           stdio: ['ignore', 'pipe', 'ignore'],
           timeout: 3000
@@ -70,7 +71,7 @@ class GitHistoryProbe extends BaseAnalyzer {
         if (checkGit === 'true') {
           isGitRepo = true;
           // Extract commit history diffs for files within the target directory
-          gitLogOutput = execSync(`git log -p -n ${maxCommits} --diff-filter=d -- .`, {
+          gitLogOutput = execFileSync('git', ['log','--no-ext-diff','--no-textconv','-p','-n',String(maxCommits),'--diff-filter=d','--','.'], {
             cwd: resolvedDir,
             stdio: ['ignore', 'pipe', 'ignore'],
             timeout: 10000,
@@ -84,7 +85,15 @@ class GitHistoryProbe extends BaseAnalyzer {
     }
 
     if (!isGitRepo || !gitLogOutput) {
-      // If not a git repo, return clean status with documentary note
+      if (hasDirectGit || options.enableGitHistory) {
+        return {
+          scanned_files_count: 0, commits_scanned: 0,
+          controls: { 'SEC-05.1': {
+            status: 'FAIL', details: 'Git history unavailable or incomplete. Review required.', findings: []
+          } },
+          gate_evidence: {}, findings
+        };
+      }
       return {
         scanned_files_count: 0,
         commits_scanned: 0,
