@@ -13,6 +13,16 @@ const path = require('path');
 const { BaseAnalyzer } = require('./base-analyzer');
 const { SECRET_PATTERNS } = require('./security-probe');
 const { safeRegexTest } = require('./security-guard');
+const { createHash } = require('node:crypto');
+const syntheticHistory = require('./synthetic-history.json');
+
+// Reviewed historical test data only. The current working tree is always scanned
+// independently. Reuse in ANY other commit/file or a change to the line blocks.
+function classifyHistoricalTest(commit, file, rule, line) {
+  const lineSha256 = createHash('sha256').update(line, 'utf8').digest('hex');
+  return syntheticHistory.find(record => record.commit === commit && record.file === file &&
+    record.rule === rule && record.lineSha256 === lineSha256);
+}
 
 // Additional git commit history secret regex patterns
 const EXTENDED_GIT_SECRET_PATTERNS = [
@@ -30,7 +40,8 @@ class GitHistoryProbe extends BaseAnalyzer {
 
   analyze(targetDir, options = {}) {
     const findings = {
-      historical_secrets: []
+      historical_secrets: [],
+      reviewed_test_data: []
     };
 
     let commitsScanned = 0;
@@ -71,7 +82,7 @@ class GitHistoryProbe extends BaseAnalyzer {
         if (checkGit === 'true') {
           isGitRepo = true;
           // Extract commit history diffs for files within the target directory
-          gitLogOutput = execFileSync('git', ['log','--no-ext-diff','--no-textconv','-p','-n',String(maxCommits),'--diff-filter=d','--','.'], {
+          gitLogOutput = execFileSync('git', ['log','--format=medium','--no-color','--no-ext-diff','--no-textconv','-p','-n',String(maxCommits),'--diff-filter=d','--','.'], {
             cwd: resolvedDir,
             stdio: ['ignore', 'pipe', 'ignore'],
             timeout: 10000,
@@ -137,7 +148,8 @@ class GitHistoryProbe extends BaseAnalyzer {
 
         for (const pattern of EXTENDED_GIT_SECRET_PATTERNS) {
           if (safeRegexTest(pattern.regex, addedContent)) {
-            findings.historical_secrets.push({
+            const reviewed = classifyHistoricalTest(currentCommit, currentFile, pattern.name, addedContent);
+            const finding = {
               rule: pattern.name,
               severity: pattern.severity,
               file: currentFile,
@@ -145,7 +157,15 @@ class GitHistoryProbe extends BaseAnalyzer {
               author: currentAuthor,
               date: currentDate,
               description: `Historical credential (${pattern.name}) committed in ${currentCommit.substring(0, 8)} on ${currentFile}`
-            });
+            };
+            if (reviewed) {
+              findings.reviewed_test_data.push({
+                ...finding, classification: 'SYNTHETIC_TEST_DATA',
+                basis: reviewed.basis, line_sha256: reviewed.lineSha256
+              });
+            } else {
+              findings.historical_secrets.push(finding);
+            }
           }
         }
       }
@@ -159,7 +179,7 @@ class GitHistoryProbe extends BaseAnalyzer {
     if (findings.historical_secrets.length === 0) {
       controls['SEC-05.1'] = {
         status: 'PASS',
-        details: `Clean Git history: zero hardcoded credentials detected across ${commitsScanned} past commit(s).`,
+        details: `No unresolved credentials across ${commitsScanned} commit(s). Reviewed synthetic test matches: ${findings.reviewed_test_data.length}.`,
         findings: []
       };
     } else {
@@ -187,5 +207,6 @@ class GitHistoryProbe extends BaseAnalyzer {
 
 module.exports = {
   GitHistoryProbe,
+  classifyHistoricalTest,
   EXTENDED_GIT_SECRET_PATTERNS
 };

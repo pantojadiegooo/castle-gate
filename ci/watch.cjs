@@ -15,6 +15,17 @@ function authorized(checks,sha,core) {
       (id===15368 || current(check,sha,core,String(id)));
   });
 }
+function recoveryCandidate(older,currentSha,core,read) {
+  for(const d of older) {
+    if(!Number.isSafeInteger(d.id)||!/^[a-f0-9]{40}$/.test(d.sha)||d.sha===currentSha) continue;
+    const states=read('deployments/'+d.id+'/statuses?per_page=10');
+    const last=states.find(entry=>entry.state!=='inactive');
+    if(last?.state!=='success') continue;
+    const checks=read('commits/'+d.sha+'/check-runs?filter=latest&per_page=100').check_runs;
+    if(authorized(checks,d.sha,core)) return d.sha;
+  }
+  return null;
+}
 function api(repo,path) {
   return JSON.parse(execFileSync('gh',['api','repos/pantojadiegooo/'+repo+'/'+path],
     {encoding:'utf8',timeout:20000}));
@@ -42,7 +53,13 @@ function monitor() {
       if(last?.state!=='success') continue;
       found=true;
       const checks=read('commits/'+d.sha+'/check-runs?filter=latest&per_page=100').check_runs;
-      record(project+' · '+d.sha+' · C4 vigente y CQS',authorized(checks,d.sha,core));
+      const ok=authorized(checks,d.sha,core);
+      record(project+' · '+d.sha+' · C4 vigente y CQS',ok);
+      if(!ok) {
+        const candidate=recoveryCandidate(deployments.slice(deployments.indexOf(d)+1,10),d.sha,core,read);
+        fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,'| '+project+' · posible restauración para revisión | '+
+          (candidate || 'Sin versión anterior autorizada')+' |\n');
+      }
       break;
     }
     if(!found) record(project+' · sin producción exitosa verificable entre los últimos 10 registros',false);
@@ -50,4 +67,4 @@ function monitor() {
   if(problems) process.exitCode=1;
 }
 if(require.main===module) monitor();
-module.exports={rulesOK,authorized};
+module.exports={rulesOK,authorized,recoveryCandidate};

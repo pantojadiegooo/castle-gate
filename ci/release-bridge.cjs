@@ -1,4 +1,6 @@
 'use strict';
+const provenance=require('./provenance.cjs');
+const {render}=require('./render.cjs');
 const {approved,current}=require('./authorization.cjs');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -110,6 +112,7 @@ function validate(sha) {
   fs.mkdirSync(evidence,{recursive:true});
   const result={schema:2,run:process.env.GITHUB_RUN_ID,attempt:process.env.GITHUB_RUN_ATTEMPT,commit:sha,core:version(),policy:'C4',conclusion:'failure',reason:'Validation not completed'};
   const temp=fs.mkdtempSync(path.join(os.tmpdir(),'castle-central-'));
+  let signingKey;
   const target=path.join(temp,'source');
   fs.mkdirSync(target);
   try {
@@ -140,14 +143,18 @@ function validate(sha) {
     const auditPassed = !audit.error && !audit.signal && audit.status === 0 && av.pass;
     result.dependencyAudit={critical:av.critical??null,high:av.high??null};
     if (!auditPassed) result.reason=av.pass ? 'Dependency audit did not complete successfully' : av.reason;
+    const dist=render(target,path.join(temp,'work'));
+    provenance.manifest(evidence,dist);
     const {privateKey,publicKey}=crypto.generateKeyPairSync('ed25519');
     const priv=path.join(temp,'private.pem'), pub=path.join(temp,'public.pem');
     fs.writeFileSync(priv,privateKey.export({type:'pkcs8',format:'pem'}),{mode:0o600});
     fs.writeFileSync(pub,publicKey.export({type:'spki',format:'pem'}));
+    signingKey=privateKey;
+    fs.copyFileSync(pub,path.join(evidence,'run-public-key.pem'));
     // Explicit trusted policy config. Never auto-discover/execute a target config JS file.
     const config=path.join(ROOT,'ci','production-policy.json');
     const artifacts=path.join(evidence,'castle');
-    const output=spawnSync(process.execPath,[path.join(ROOT,'bin','castle-gate.js'),'scan','--dir',target,'--level','C4','--env','production','--project',REPO,'--commit',sha,'--config',config,'--key',priv,'--output-dir',artifacts],{cwd:ROOT,encoding:'utf8',timeout:480000,maxBuffer:16*1024*1024});
+    const output=spawnSync(process.execPath,[path.join(ROOT,'bin','castle-gate.js'),'scan','--dir',target,'--level','C4','--env','production','--project',REPO,'--commit',sha,'--config',config,'--key',priv,'--output-dir',artifacts],{cwd:ROOT,env:{...process.env,CASTLE_RENDERED_DIR:dist},encoding:'utf8',timeout:480000,maxBuffer:16*1024*1024});
     fs.writeFileSync(path.join(evidence,'engine-summary.log'),(output.stdout||'')+'\n'+(output.stderr||''));
     if(output.error || output.signal || output.status!==0) {
       const reason='Canonical C4 engine did not authorize this release';
@@ -158,7 +165,6 @@ function validate(sha) {
     const cert=JSON.parse(fs.readFileSync(certPath,'utf8'));
     if(!certificateVerdict(cert,sha)) throw new Error('Missing signed C4 authorization for exact commit');
     run(process.execPath,[path.join(ROOT,'bin','castle-verify.js'),'--cert',certPath,'--key',pub,'--commit',sha]);
-    fs.copyFileSync(pub,path.join(evidence,'run-public-key.pem'));
     if (!auditPassed) throw new Error('Dependency policy did not authorize release');
     result.conclusion='success'; result.reason='Central C4 and independent certificate verification passed';
     result.certificateDigest=cert.integrity.certificate_digest;
@@ -174,6 +180,7 @@ function validate(sha) {
         ' · Altas: '+(counts?.high??'sin datos')+'\n');
     }
     fs.writeFileSync(path.join(evidence,'result.json'),JSON.stringify(result,null,2));
+    if(signingKey) provenance.seal(evidence,signingKey);
   }
   console.log(result.conclusion==='success'?'CENTRAL C4 PASSED':'CENTRAL C4 BLOCKED: '+result.reason);
   return result.conclusion==='success'?0:1;
@@ -188,7 +195,7 @@ function reportVerdict(r,sha,core) {
 function verifyEvidence(dir,sha,core) {
   try {
     const report=JSON.parse(fs.readFileSync(path.join(dir,'result.json'),'utf8'));
-    if (!reportVerdict(report,sha,core)) return false;
+    if (!reportVerdict(report,sha,core) || !provenance.verify(dir,report)) return false;
     const file=path.join(dir,'castle','release-certificate.json');
     const cert=JSON.parse(fs.readFileSync(file,'utf8'));
     if (!certificateVerdict(cert,sha) || cert.integrity.certificate_digest!==report.certificateDigest) return false;
@@ -201,14 +208,26 @@ function verifyEvidence(dir,sha,core) {
 async function publish(sha) {
   validateSha(sha); const core=version();
   const valid=process.env.DOWNLOAD_OUTCOME==='success' && verifyEvidence(path.join(process.cwd(),'ci-result'),sha,core);
-  const pass=valid && approved(sha,process.env);
+  const envelope=path.join(process.cwd(),'ci-result',provenance.envelopeName);
+  const fingerprint=fs.existsSync(envelope)?' DSSE SHA-256: '+provenance.hash(envelope):'';
+  const ownerApproved=approved(sha,process.env);
+  let pass=valid && ownerApproved;
+  let receipt='';
+  try {
+    const digest=await require('./vault.cjs').archive({repository:REPO,commit:sha,core,run:process.env.GITHUB_RUN_ID,
+      attempt:process.env.GITHUB_RUN_ATTEMPT,valid,ownerApproved,dsse:fs.existsSync(envelope)?provenance.hash(envelope):null});
+    if(digest) receipt=' KMS receipt SHA-256: '+digest;
+  } catch {
+    pass=false;
+    console.error('::error::External audit receipt not verified. Approval refused.');
+  }
   const token=await appToken(true);
   try {
-    const safeReason=valid && !pass?'C4 requires explicit owner approval for this exact commit.':pass?'Central C4 and independently verified commit-bound certificate passed.':'Central C4 rejected the release or required evidence is absent. Consult the private Castle Gate workflow.';
+    const safeReason=valid && !ownerApproved?'C4 requires explicit owner approval for this exact commit.':pass?'Central C4 and independently verified commit-bound certificate passed.':'Central C4 rejected the release or required evidence is absent. Consult the private Castle Gate workflow.';
     const check=await api('/repos/'+REPO+'/check-runs',token,'POST',{
       name:NAME,head_sha:sha,status:'completed',conclusion:pass?'success':'failure',
       external_id:core+':'+sha,details_url:'https://github.com/pantojadiegooo/castle-gate/actions/runs/'+process.env.GITHUB_RUN_ID,
-      output:{title:pass?'C4: PASSED':'C4: BLOCKED',summary:safeReason}
+      output:{title:pass?'C4: PASSED':'C4: BLOCKED',summary:safeReason+fingerprint+receipt}
     });
     if(!check.id || check.name!==NAME || String(check.app?.id)!==process.env.CASTLE_GATE_APP_ID || check.external_id!==core+":"+sha || check.head_sha!==sha || check.conclusion!==(pass?'success':'failure')) throw new Error('Check publication did not verify');
     console.log('Published trusted check',check.id,check.conclusion);
