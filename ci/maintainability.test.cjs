@@ -1,0 +1,32 @@
+'use strict';
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { MaintainabilityProbe } = require('../castle-gate/analyzers/maintainability-probe');
+
+test('generated npm records are not source lines and dependency checks remain active', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-maintainability-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const write = (file, data) => fs.writeFileSync(path.join(dir, file), data);
+  const analyze = () => new MaintainabilityProbe().analyze(dir).controls;
+  const packages = { '': { name:'demo' } };
+  for (let i = 0; i < 300; i++) packages['node_modules/lib' + i] = {version:'1.0.0'};
+  const data = JSON.stringify({lockfileVersion: 3, packages}, null, 2);
+  write('package-lock.json', data);
+  write('package.json', JSON.stringify({dependencies:{lib0:'*'}}));
+  const controls = analyze();
+  assert.equal(controls['MNT-01.1'].status, 'PASS');
+  assert.equal(controls['MNT-02.1'].status, 'FAIL');
+  write('package.json', '{');
+  assert.equal(analyze()['MNT-02.1'].status, 'FAIL');
+  write('settings.json', data);
+  assert.equal(analyze()['MNT-01.1'].status, 'FAIL');
+  write('settings.json', '{}');
+  write('package-lock.json', 'invalid\n'.repeat(801));
+  assert.equal(analyze()['MNT-01.1'].status, 'FAIL');
+  write('package-lock.json', data);
+  write('source.js', 'export const a = 1;\n' + '// source\n'.repeat(801));
+  assert.equal(analyze()['MNT-01.1'].status, 'FAIL');
+});

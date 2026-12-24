@@ -13,6 +13,19 @@ const fs = require('fs');
 const path = require('path');
 const { BaseAnalyzer } = require('./base-analyzer');
 
+// A root npm lockfile contains generated dependency records, not source lines.
+// Keep it in discovery and dependency hygiene checks even when it is large.
+function isNpmInventory(content) {
+  try {
+    const lock = JSON.parse(content);
+    const root = lock?.packages?.[''];
+    return [2, 3].includes(lock?.lockfileVersion) &&
+      Boolean(root && typeof root === 'object' && !Array.isArray(root));
+  } catch {
+    return false;
+  }
+}
+
 class MaintainabilityProbe extends BaseAnalyzer {
   constructor() {
     super('CastleMaintainabilityProbe', '1.0.0');
@@ -44,7 +57,7 @@ class MaintainabilityProbe extends BaseAnalyzer {
       const lines = content.split('\n');
 
       // 1. Monolithic Files Check (> 800 LOC)
-      if (lines.length > 800) {
+      if (lines.length > 800 && !(relPath === 'package-lock.json' && isNpmInventory(content))) {
         findings.monolithic_files.push({
           file: relPath,
           line_count: lines.length,
@@ -134,7 +147,14 @@ class MaintainabilityProbe extends BaseAnalyzer {
             });
           }
         }
-      } catch (e) {}
+      } catch {
+        findings.lockfile_issues.push({
+          file: 'package.json',
+          rule: 'INVALID_MANIFEST',
+          description: 'Cannot evaluate dependency ranges from package.json.',
+          severity: 'HIGH'
+        });
+      }
     }
 
     // Map probe findings to CQS atomic controls
