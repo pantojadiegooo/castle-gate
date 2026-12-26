@@ -139,7 +139,8 @@ class DomSemanticsProbe extends BaseAnalyzer {
   }
 
   analyze(targetDir, options = {}) {
-    const htmlFiles = this.discoverFiles(targetDir, {
+    const rendered = process.env.CASTLE_RENDERED_DIR;
+    const htmlFiles = rendered !== undefined ? [] : this.discoverFiles(targetDir, {
       ...options,
       allowedExtensions: ['.html', '.htm', '.php', '.jsx', '.tsx', '.vue', '.astro']
     });
@@ -157,6 +158,18 @@ class DomSemanticsProbe extends BaseAnalyzer {
     };
 
     let totalHtmlFiles = htmlFiles.length;
+
+    if (rendered !== undefined) {
+      try {
+        totalHtmlFiles = require('./rendered-pages').inspectRenderedPages(targetDir, rendered, findings, this);
+      } catch {
+        const ids = ['ACC-01.1','ACC-01.2','ACC-02.1','ACC-03.1','ACC-04.1','UX-01.1','SEO-02.1'];
+        const controls = Object.fromEntries(ids.map(id => [id, {
+          status:'FAIL', details:'Rendered page set is incomplete, invalid or unreadable.', findings:[]
+        }]));
+        return {scanned_files_count:0, controls, gate_evidence:{}, findings};
+      }
+    }
 
     for (const filePath of htmlFiles) {
       const relPath = path.relative(targetDir, filePath);
@@ -340,7 +353,7 @@ class DomSemanticsProbe extends BaseAnalyzer {
       // ACC-03.1: Color Contrast & Alt Text (WCAG 2.1 AA)
       const visualA11yIssues = findings.missing_alt_images.length + findings.missing_lang.length + findings.color_contrast_violations.length;
       if (visualA11yIssues === 0) {
-        controls['ACC-03.1'] = { status: 'PASS', details: 'WCAG 2.1 AA compliant color contrast (>=4.5:1), alt text present on all images, and html lang specified.', findings: [] };
+        controls['ACC-03.1'] = { status: 'PASS', details: 'No low contrast found in measurable inline color pairs. Image alternatives and language checks passed.', findings: [] };
       } else {
         controls['ACC-03.1'] = {
           status: 'FAIL',

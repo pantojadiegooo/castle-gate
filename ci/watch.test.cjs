@@ -19,3 +19,18 @@ test('require both pinned check providers for rules and deployment monitoring',(
   rules[3].parameters.required_status_checks[0].integration_id=null;
   assert.equal(rulesOK(rules),false);
 });
+
+test('recovery requires a different successful deployment with both current checks',()=>{
+  const {recoveryCandidate}=require('./watch.cjs');
+  const sha='c'.repeat(40),core='b'.repeat(40),prior='d'.repeat(40);
+  const checks=['Castle Gate Central / C4','CQS v1.1 Policy Evaluation'].map((name,i)=>({
+    name,app:{id:i?15368:6263707},head_sha:prior,external_id:core+':'+prior,status:'completed',
+    conclusion:'success',completed_at:new Date().toISOString()
+  }));
+  const find=state=>recoveryCandidate([{id:1,sha},{id:2,sha:prior}],sha,core,
+    p=>p.startsWith('deployments/')?[{state:'inactive'},{state}]:{check_runs:checks});
+  assert.equal(find('success'),prior);
+  assert.equal(find('failure'),null);
+  checks[0].conclusion='failure';
+  assert.equal(find('success'),null);
+});

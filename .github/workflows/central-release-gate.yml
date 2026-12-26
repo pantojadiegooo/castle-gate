@@ -65,6 +65,9 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
   publish:
+    permissions:
+      contents: read
+      id-token: write
     needs: [discover, validate]
     if: always() && needs.discover.result == 'success' && needs.discover.outputs.has_targets == 'true'
     runs-on: ubuntu-latest
@@ -88,6 +91,10 @@ jobs:
           path: ci-result
       - name: Report authoritative check (absence of evidence means failure)
         env:
+          VAULT_MODE: ${{ vars.CASTLE_VAULT_MODE }}
+          VAULT_KEY: ${{ vars.CASTLE_VAULT_KEY }}
+          VAULT_BUCKET: ${{ vars.CASTLE_VAULT_BUCKET }}
+          VAULT_ROLE: ${{ vars.CASTLE_VAULT_ROLE }}
           DOWNLOAD_OUTCOME: ${{ steps.evidence.outcome }}
           TARGET_SHA: ${{ matrix.sha }}
           APPROVED_SHA: ${{ inputs.approved_sha }}

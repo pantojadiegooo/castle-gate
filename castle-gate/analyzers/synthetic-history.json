@@ -1,0 +1,58 @@
+[
+  {
+    "commit": "33503be57556ea971608d753b86eda868327111f",
+    "file": "test/commercial/payments-webhooks.test.js",
+    "rule": "Generic High-Entropy Secret in Assignment",
+    "lineSha256": "d3d12b801e4df8d8d086429f00123a56f48b17108f41a3ab28edbb97189f4d07",
+    "basis": "In-memory webhook unit test with synthetic signing input"
+  },
+  {
+    "commit": "d3697456bb9976a1ce4a954ce648e76e97e629bb",
+    "file": "test/commercial/payments-webhooks.test.js",
+    "rule": "Generic High-Entropy Secret in Assignment",
+    "lineSha256": "0ab7a3439b3fab30cc2cecc8fbb8840a3e47df7040a659c5c5f3d05e29790ca3",
+    "basis": "In-memory webhook unit test with synthetic signing input"
+  },
+  {
+    "commit": "3d612373733a596be8d3a04db88079b31c7522a0",
+    "file": "test/fixtures/fail-project/.castle/compliance-report.html",
+    "rule": "AWS Access Key ID",
+    "lineSha256": "f4804fd7ca82c58879471f78f37e6a5181747cd6bf0f5cbb868b945fc7c49a26",
+    "basis": "Published AWS documentation example in the negative test or its generated report"
+  },
+  {
+    "commit": "3d612373733a596be8d3a04db88079b31c7522a0",
+    "file": "test/fixtures/fail-project/.castle/compliance-report.html",
+    "rule": "Generic Password in Connection String",
+    "lineSha256": "0bc49640536c560a3f373863f2b2a48fed6a8763a62acf653a2340a4cb064985",
+    "basis": "Negative test database URI in scanner test or its generated report"
+  },
+  {
+    "commit": "3d612373733a596be8d3a04db88079b31c7522a0",
+    "file": "test/fixtures/fail-project/.castle/compliance-report.json",
+    "rule": "AWS Access Key ID",
+    "lineSha256": "d2441d7c4afe959d2b8addc5f112e9c8c163c4e916e57b231e48907514008ae3",
+    "basis": "Published AWS documentation example in the negative test or its generated report"
+  },
+  {
+    "commit": "3d612373733a596be8d3a04db88079b31c7522a0",
+    "file": "test/fixtures/fail-project/.castle/compliance-report.json",
+    "rule": "Generic Password in Connection String",
+    "lineSha256": "1a245c0b60293432ecbf3718c7233a057ecd5f284c2097d2dba9b200e6ab61fa",
+    "basis": "Negative test database URI in scanner test or its generated report"
+  },
+  {
+    "commit": "3d612373733a596be8d3a04db88079b31c7522a0",
+    "file": "test/fixtures/fail-project/src/config.js",
+    "rule": "AWS Access Key ID",
+    "lineSha256": "c8198803e8fdf958a98499fc15f3885453ddfbd7f3a8ece6e104d26af3376315",
+    "basis": "Published AWS documentation example in the negative test or its generated report"
+  },
+  {
+    "commit": "3d612373733a596be8d3a04db88079b31c7522a0",
+    "file": "test/fixtures/fail-project/src/config.js",
+    "rule": "Generic Password in Connection String",
+    "lineSha256": "0f9a48c6c170f0b55c946c72e51b4e4803186148b60b6dd5900cd24b243c89f9",
+    "basis": "Negative test database URI in scanner test or its generated report"
+  }
+]

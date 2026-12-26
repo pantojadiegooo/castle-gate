@@ -61,7 +61,15 @@ test('publication requires matching signed C4 evidence from this attempt',t=>{
   const out=path.join(dir,'castle');
   exportReleaseCertificateToFile(cert,out);
   fs.writeFileSync(path.join(dir,'run-public-key.pem'),publicKey.export({type:'spki',format:'pem'}));
+  const provenance=require('./provenance.cjs');
+  fs.writeFileSync(path.join(dir,'site-manifest.json'),'[]');
+  fs.writeFileSync(path.join(dir,'dependency-delta.json'),'{}');
+  assert.equal(verifyEvidence(dir,a,b),false);
+  provenance.seal(dir,privateKey);
   assert.equal(verifyEvidence(dir,a,b),true);
+  fs.appendFileSync(path.join(dir,'dependency-delta.json'),' ');
+  assert.equal(verifyEvidence(dir,a,b),false);
+  fs.writeFileSync(path.join(dir,'dependency-delta.json'),'{}');
   cert.certificate_id='changed';
   exportReleaseCertificateToFile(cert,out);
   assert.equal(verifyEvidence(dir,a,b),false);
