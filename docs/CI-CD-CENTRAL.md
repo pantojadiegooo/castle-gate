@@ -27,9 +27,19 @@ Tras integrar, lanzar el workflow completo. Verificar los dos checks del SHA en 
 
 ## Operación con propietario único
 
-Para autorizar, abrir Actions → Castle Gate Central → Run workflow desde main. Escribir el SHA completo del candidato en approved_sha con la cuenta del propietario. La autorización solo se aplica a ese candidato en el primer intento y requiere evidencia C4 válida. Para un PR, revisar si GitHub exige el SHA de la fusión provisional. Una ejecución manual sin SHA reevalúa todos los candidatos y no concede autorización. Un token que opere en nombre del propietario puede figurar con su identidad. Esto no demuestra presencia humana.
+Evaluar primero desde main y descargar el expediente privado del SHA exacto. Revisar el resultado C4 y calcular SHA-256 sobre los bytes de `site-manifest.json`. Para un PR, comprobar si GitHub exige el SHA de la fusión provisional. La decisión técnica del certificado de evaluación es un requisito previo del check central.
 
-El escaneo programado solicita una evaluación nueva al observar un resultado de 24 horas o más. El monitor considera vencido ese resultado, pero GitHub no anula automáticamente checks previos al cumplirse el plazo. Los retrasos de Actions pueden ampliar el intervalo. La comparación con el primer padre registra cambios de inventario en dependency-delta.json y bloquea integridad ausente o modificada a versión constante.
+Registrar en `CASTLE_APPROVER_PUBLIC_KEY` solo la clave pública Ed25519 en formato SPKI PEM. La clave privada se mantiene bajo custodia del aprobador, fuera de GitHub, CI y el firmante de auditoría. Una aprobación debe firmar los bytes UTF-8 de la lista JSON compacta, en este orden.
+
+```text
+["castle-gate/production-approval/v1","pantojadiegooo/servicios-castillo","production","C4",shaSitio,shaMotor,digestManifiesto,expires,nonce]
+```
+
+`shaSitio` y `shaMotor` son SHA Git completos en minúscula, `digestManifiesto` es SHA-256 hexadecimal, `expires` es un entero Unix en segundos con vigencia máxima de una hora al verificar y `nonce` son 16 bytes aleatorios codificados en hexadecimal. El propietario introduce el SHA como `approved_sha` y concatena `expires.nonce.digestManifiesto.signature` como `approval_proof`, con firma Ed25519 en base64url sin relleno. La prueba solo puede consumirse con una validación vigente en el primer intento del dispatch. Si la recompilación cambia el manifiesto, se rechaza. Si el recibo consumió el nonce pero el check no se publicó, investigar la ejecución y emitir una nueva aprobación después de revisar la evidencia.
+
+El actor de GitHub identifica al solicitante y la firma autentica la posesión de una clave aparte. Para acreditar presencia humana y que el aprobador vio el despliegue exacto se requiere un mecanismo transaccional con verificación de usuario, por ejemplo, WebAuthn con revisión del commit, digest e ID de Vercel. Un check exitoso puede permanecer visible tras caducar. El consumidor de producción debe verificar vigencia y correspondencia justo antes de promover. El puente solo publica el check.
+
+El escaneo programado vuelve a evaluar al vencer la aprobación exitosa o al cumplir 24 horas una decisión fallida. El monitor también comprueba si el ruleset del sitio exige al menos una revisión y aprobación independiente del último push. La comparación con el primer padre registra cambios de inventario en dependency-delta.json y bloquea integridad ausente o modificada a versión constante.
 
 El monitor privado corre con cada cambio de main y cada seis horas. Su resumen usa el último despliegue exitoso entre los diez recientes de cada entorno de producción registrado en GitHub. Una alerta aparece como ejecución fallida. Consultar el resumen y la configuración directa del proveedor antes de intervenir. No acredita el dominio activo, no promueve ni revierte despliegues. Un administrador con escritura en main puede cambiar este monitor. Para protección preventiva se requieren reglas de rama disponibles en el plan de GitHub y permisos administrativos.
 
@@ -41,8 +51,10 @@ El expediente contiene un manifiesto SHA-256 de dist y una declaración in-toto 
 
 El monitor propone una versión anterior únicamente si tiene un despliegue exitoso previo en el mismo entorno y controles vigentes para el mismo SHA. Nunca promueve automáticamente una versión no comprobada. Confirmar dominio, revisión activa y compatibilidad de datos antes de autorizar una restauración.
 
-## Recibos externos opcionales
+## Recibos externos de autorización
 
 El propietario debe disponer de una clave asimétrica AWS KMS ECC_NIST_P256 SIGN_VERIFY y un bucket privado con Object Lock habilitado y versionado en la misma cuenta y región. Conceder al rol solamente kms:Sign, kms:Verify sobre la clave y s3:PutObject, s3:PutObjectRetention, s3:GetObjectRetention sobre el prefijo castle-gate/. Limitar la confianza OIDC a aud sts.amazonaws.com y sub repo:pantojadiegooo/castle-gate:ref:refs/heads/main. Proteger antes la rama y la configuración de Actions.
 
-Para activar el servicio configurar las variables CASTLE_VAULT_ROLE (ARN), CASTLE_VAULT_KEY (ARN de clave), CASTLE_VAULT_BUCKET y CASTLE_VAULT_MODE=required. Validar costos y plazo de conservación antes de activar. El modo COMPLIANCE impide borrar la versión durante 90 días incluso al administrador. Solo se almacena el recibo con los identificadores, la decisión técnica, aprobación y huella DSSE. No se envían código, secretos o informes completos. La configuración parcial, errores de firma o retención sin confirmar deniegan la publicación. Sin ninguna variable el servicio externo está desactivado. Proteger las variables contra su eliminación.
+Para activar el servicio configurar `CASTLE_VAULT_ROLE` (ARN), `CASTLE_VAULT_KEY` (ARN de clave), `CASTLE_VAULT_BUCKET` y `CASTLE_VAULT_MODE=required`. Validar costos, políticas y plazo de conservación antes de activar. El modo COMPLIANCE protege la versión durante 90 días. El recibo incluye identificadores, decisión técnica, firma de aprobación, huella de la clave pública, digest del manifiesto y huella DSSE. La ruta `castle-gate/approvals/<nonce>.json` reserva un nonce mediante escritura condicional. Exigir escrituras con esa precondición y denegar marcadores de borrado al rol. Conservar el identificador de versión para auditoría. La falta de configuración, una escritura rechazada, un error de firma o una retención sin confirmar bloquean cualquier check exitoso. Las evaluaciones técnicas pueden seguir ejecutándose.
+
+Antes de habilitar la promoción, verificar en un entorno aislado el rol OIDC y su sujeto real, la retención por versión, un intento duplicado y el fallo por indisponibilidad. Cruzar los recibos con CloudTrail y Vercel para detectar eventos omitidos.

@@ -20,6 +20,7 @@
   ],
   "scripts": {
     "test": "node tests/provenance-attestations.test.js && node tests/supply-chain.test.js && node tests/reevaluation.test.js && node tests/quality-engineering.test.js && node tests/runtime-verification.test.js",
+    "test:bridge": "node --test ci/*.test.cjs",
     "test:provenance": "node tests/provenance-attestations.test.js",
     "test:supply-chain": "node tests/supply-chain.test.js",
     "test:reevaluation": "node tests/reevaluation.test.js",
