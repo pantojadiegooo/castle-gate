@@ -1,7 +1,7 @@
 'use strict';
 const assert=require('node:assert/strict');
 const {test}=require('node:test');
-const {auditVerdict,certificateVerdict,candidateShas,reportVerdict}=require('./release-bridge.cjs');
+const {auditVerdict,certificateVerdict,candidateShas,reportVerdict,publicationAllowed}=require('./release-bridge.cjs');
 const a='a'.repeat(40),b='b'.repeat(40),c='c'.repeat(40);
 const clean={metadata:{vulnerabilities:{critical:0,high:0,moderate:0,low:0,info:0,total:0}}};
 test('audit fails closed on absent, malformed, inconsistent, high or critical evidence',()=>{
@@ -27,6 +27,17 @@ test('discover exact main, open PR head and merge only; reject invalid SHA',()=>
   assert.deepEqual(candidateShas(a,[{state:'open',base:{ref:'main'},head:{sha:b},merge_commit_sha:c},{state:'closed',base:{ref:'main'},head:{sha:'d'.repeat(40)}}]),[a,b,c]);
   assert.throws(()=>candidateShas('bad',[]));
 });
+test('a successful check requires current approval, full local evidence and a verified storage receipt',()=>{
+  const now=Date.UTC(2026,0,1);
+  const approval={expires:now/1000+60};
+  const receipt='a'.repeat(64);
+  assert.equal(publicationAllowed(true,approval,receipt,now),true);
+  assert.equal(publicationAllowed(false,approval,receipt,now),false);
+  assert.equal(publicationAllowed(true,null,receipt,now),false);
+  assert.equal(publicationAllowed(true,approval,null,now),false);
+  assert.equal(publicationAllowed(true,approval,'unverified',now),false);
+  assert.equal(publicationAllowed(true,approval,receipt,approval.expires*1000),false);
+});
 
 const fs=require('node:fs');
 const path=require('node:path');
@@ -39,7 +50,10 @@ function temporary(t) {
 test('npm can load isolated user and global configurations offline',t=>{
   const dir=temporary(t);
   const flags=auditConfig(dir);
-  const output=require('node:child_process').execFileSync('npm',['config','get','userconfig',...flags,'--offline'],{cwd:dir,encoding:'utf8'});
+  const npmCli=process.env.npm_execpath;
+  if(process.platform==='win32' && !npmCli) return t.skip('Use npm run test:bridge on Windows to provide npm_execpath');
+  const output=require('node:child_process').execFileSync(npmCli?process.execPath:'npm',
+    [...(npmCli?[npmCli]:[]),'config','get','userconfig',...flags,'--offline'],{cwd:dir,encoding:'utf8'});
   assert.equal(output.trim(),path.join(dir,'userconfig.npmrc'));
 });
 test('publication requires matching signed C4 evidence from this attempt',t=>{
@@ -62,11 +76,33 @@ test('publication requires matching signed C4 evidence from this attempt',t=>{
   exportReleaseCertificateToFile(cert,out);
   fs.writeFileSync(path.join(dir,'run-public-key.pem'),publicKey.export({type:'spki',format:'pem'}));
   const provenance=require('./provenance.cjs');
-  fs.writeFileSync(path.join(dir,'site-manifest.json'),'[]');
+  const manifest=path.join(dir,'site-manifest.json');
+  const site=JSON.stringify([{name:'index.html',sha256:'e'.repeat(64)}]);
+  fs.writeFileSync(manifest,'[]');
   fs.writeFileSync(path.join(dir,'dependency-delta.json'),'{}');
   assert.equal(verifyEvidence(dir,a,b),false);
+  assert.throws(()=>provenance.seal(dir,privateKey),/Invalid build manifest/);
+  fs.writeFileSync(manifest,site);
+  const evidenceFile=path.join(out,'evidence.json');
+  const sbomFile=path.join(out,'sbom-cyclonedx.json');
+  assert.throws(()=>provenance.seal(dir,privateKey),/evidence\.json/);
+  const sbom={bomFormat:'CycloneDX',components:[]};
+  const {canonicalHash}=require('../castle-gate/crypto/canonicalizer');
+  const evidence={target_system:{commit_sha:a,environment:'production'},
+    assessment:{gate_level:'C4',gate_decision:'PASSED'},artifacts:{sbom_cyclonedx_sha256:canonicalHash(sbom)}};
+  fs.writeFileSync(evidenceFile,JSON.stringify(evidence));
+  assert.throws(()=>provenance.seal(dir,privateKey),/sbom-cyclonedx\.json/);
+  fs.writeFileSync(sbomFile,JSON.stringify({...sbom,components:[{name:'different'}]}));
+  assert.throws(()=>provenance.seal(dir,privateKey),/Invalid bound evidence or SBOM/);
+  fs.writeFileSync(sbomFile,JSON.stringify(sbom));
   provenance.seal(dir,privateKey);
   assert.equal(verifyEvidence(dir,a,b),true);
+  for(const file of [evidenceFile,sbomFile,manifest]) {
+    const data=fs.readFileSync(file);
+    fs.unlinkSync(file);
+    assert.equal(verifyEvidence(dir,a,b),false);
+    fs.writeFileSync(file,data);
+  }
   fs.appendFileSync(path.join(dir,'dependency-delta.json'),' ');
   assert.equal(verifyEvidence(dir,a,b),false);
   fs.writeFileSync(path.join(dir,'dependency-delta.json'),'{}');

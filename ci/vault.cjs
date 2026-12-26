@@ -1,5 +1,5 @@
 'use strict';
-// Optional independent receipt. The AWS role must trust only this repository's main ref.
+// Successful decisions require an independent receipt. Restrict the AWS role to the trusted workflow.
 const {execFileSync}=require('node:child_process');
 const fs=require('node:fs');
 const os=require('node:os');
@@ -40,7 +40,10 @@ function writeReceipt(record,cfg,dir,aws,now=Date.now()) {
   if(aws('kms','verify',...params,'--signature','fileb://'+sig).SignatureValid!==true) throw Error('KMS verification failed');
   const body=path.join(dir,'receipt.json');
   fs.writeFileSync(body,JSON.stringify({recordBase64:data.toString('base64'),...signed}));
-  const key='castle-gate/'+record.commit+'/'+record.run+'-'+record.attempt+'.json';
+  const nonce=record.approval?.nonce;
+  if(record.approval && !/^[a-f0-9]{32}$/.test(nonce)) throw Error('Invalid approval nonce');
+  const key=nonce ? 'castle-gate/approvals/'+nonce+'.json' :
+    'castle-gate/'+record.commit+'/'+record.run+'-'+record.attempt+'.json';
   const retain=new Date(now+90*86400000).toISOString();
   const location=['--bucket',cfg.bucket,'--key',key,'--expected-bucket-owner',cfg.account];
   const checksum=crypto.createHash('sha256').update(fs.readFileSync(body)).digest('base64');
