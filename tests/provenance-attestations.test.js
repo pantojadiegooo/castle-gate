@@ -11,6 +11,7 @@ const __dirname = path.dirname(__filename);
 
 // Base castle-gate imports
 import gate from '../castle-gate/index.js';
+import evidenceHelpers from './helpers/complete-evidence.cjs';
 const {
   createPAE,
   createDsseEnvelope,
@@ -763,25 +764,15 @@ describe('Castle Gate — Phase 3: Provenance, Attestations & Transparency Suite
   });
 
   describe('7. Gate Decision Engine Step 3.6 Integration & Invariants', () => {
-    const mockCqsPass = {
-      specification_version: '1.1.0',
-      evaluation_id: 'EVAL-TEST-36',
-      summary: {
-        cqs_raw_score: 95.0,
-        cqs_display_score: 95.0,
-        final_verdict: 'PASS_RELEASE',
-        total_applicable_weight: 100,
-        total_excluded_weight: 0,
-        has_unexecuted_components: false
-      },
-      gate_breakers: { status: 'CLEARED', evaluated_gates: [] },
-      domains: []
-    };
+    // Complete evidence: an empty CQS result (domains: []) must never be PASSED (fail closed).
+    const mockCqsPass = evidenceHelpers.completeCqsResult('EVAL-TEST-36');
+    const scan_integrity = evidenceHelpers.completeScanIntegrity();
 
     it('should pass cleanly when CQS passes and provenance rules are omitted (No Accidental Enforcement)', () => {
       const decision = evaluateGateDecision({
         cqs_evaluation_result: mockCqsPass,
-        gate_level: 'C1'
+        gate_level: 'C1',
+        scan_integrity
       });
 
       assert.strictEqual(decision.gate_state, 'PASSED');
@@ -799,6 +790,7 @@ describe('Castle Gate — Phase 3: Provenance, Attestations & Transparency Suite
         cqs_evaluation_result: mockCqsPass,
         gate_level: 'C1',
         policy_override: policyOverride,
+        scan_integrity,
         provenance_evidence: {} // Missing provenance
       });
 
@@ -821,7 +813,8 @@ describe('Castle Gate — Phase 3: Provenance, Attestations & Transparency Suite
 
       const decision = evaluateGateDecision({
         cqs_evaluation_result: cqsBreakerTriggered,
-        gate_level: 'C1'
+        gate_level: 'C1',
+        scan_integrity
       });
 
       assert.strictEqual(decision.gate_state, 'BLOCKED');
@@ -1216,11 +1209,12 @@ describe('Castle Gate — Phase 3: Provenance, Attestations & Transparency Suite
 
   describe('8. Post-GA Hotfix: Exact Commit Binding Suite', () => {
     it('test_certificate_binds_exact_evaluated_commit: certificate must bind exact evaluated commit and reject unspecified_sha or mismatch', () => {
-      const mockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'commit-bind-test-'));
+      const mockDir = evidenceHelpers.makeCleanSourceDir('commit-bind-test-');
       const testCommitSha = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
 
       // 1. Positive: when commit_sha is provided or resolved, both bound_evidence and release_certificate must match it
-      const scanResult = gate.runNativeScan(mockDir);
+      // (clean source + complete evidence: an empty directory can no longer earn a certificate)
+      const scanResult = evidenceHelpers.cleanCompleteScan(mockDir);
       // Verification is only meaningful for signed certificates checked against an operator key.
       const bindKeys = gate.generateKeyPair();
       const execution = gate.executeCastleGate({

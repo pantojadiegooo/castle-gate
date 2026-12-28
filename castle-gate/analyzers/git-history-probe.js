@@ -55,8 +55,9 @@ class GitHistoryProbe extends BaseAnalyzer {
         commits_scanned: 0,
         controls: {
           'SEC-05.1': {
-            status: 'PASS',
-            details: 'Git history audit bypassed via skipGitHistory option.',
+            status: 'UNEXECUTED',
+            unexecuted: true,
+            details: 'Git history audit skipped via skipGitHistory option; historical secret exposure is unverified.',
             findings: []
           }
         },
@@ -110,8 +111,9 @@ class GitHistoryProbe extends BaseAnalyzer {
         commits_scanned: 0,
         controls: {
           'SEC-05.1': {
-            status: 'PASS',
-            details: 'Target directory is not a Git repository; commit history audit bypassed.',
+            status: 'UNEXECUTED',
+            unexecuted: true,
+            details: 'Target directory is not a Git repository; commit history could not be audited (fail closed: UNEXECUTED, never PASS).',
             findings: []
           }
         },

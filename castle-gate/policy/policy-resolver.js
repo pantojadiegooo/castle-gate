@@ -30,49 +30,185 @@ function loadPolicyAssets() {
   };
 }
 
+const RATIFIED_MATRIX_PATH = path.join(__dirname, 'CASTLE-GATE-POLICY-MATRIX-RATIFIED.json');
+
 /**
- * Resolves a Gate Policy for a target level.
- * 
- * @param {string} level 'C1' | 'C2' | 'C3' | 'C4' | 'C5' | 'C6'
- * @param {Object} [customPolicyOverride] Optional policy override object
- * @returns {Object} Resolved and validated Gate Policy
+ * Loads the ratified policy matrix (the governing authority). Returns null only if the
+ * file is absent; a present-but-corrupt ratified matrix is a hard error (fail closed).
  */
-function resolveGatePolicy(level, customPolicyOverride = null) {
+function loadRatifiedPolicies() {
+  if (!fs.existsSync(RATIFIED_MATRIX_PATH)) return null;
+  const data = JSON.parse(fs.readFileSync(RATIFIED_MATRIX_PATH, 'utf8'));
+  if (!data || typeof data.policies !== 'object' || data.policies === null) {
+    throw new Error('[Gate Policy Resolver] Ratified policy matrix is malformed (missing "policies").');
+  }
+  return data.policies;
+}
+
+/**
+ * Engine safety floors. These are not governance thresholds: they are the minimum evidence
+ * the engine needs before it can call anything PASSED. Policies and overrides can only make
+ * them stricter (see tightenPolicy), never looser.
+ *
+ * minimum_executed_weight_ratio: share (0..1) of the nominal CQS weight that must have been
+ * actually measured (PASS/FAIL). An empty repository measures ~10%.
+ */
+const LEVEL_SAFETY_FLOORS = Object.freeze({
+  C1: { minimum_executed_weight_ratio: 0.20, require_scan_integrity: true },
+  C2: { minimum_executed_weight_ratio: 0.30, require_scan_integrity: true },
+  C3: { minimum_executed_weight_ratio: 0.45, require_scan_integrity: true },
+  C4: {
+    minimum_executed_weight_ratio: 0.60,
+    require_scan_integrity: true,
+    supply_chain_rules: {
+      block_cisa_kev_active: true,
+      block_critical_vulnerabilities: true,
+      require_conclusive_dependency_audit: true
+    }
+  },
+  C5: {
+    minimum_executed_weight_ratio: 0.75,
+    require_scan_integrity: true,
+    supply_chain_rules: {
+      block_cisa_kev_active: true,
+      block_critical_vulnerabilities: true,
+      require_conclusive_dependency_audit: true
+    }
+  },
+  C6: {
+    minimum_executed_weight_ratio: 0.85,
+    require_scan_integrity: true,
+    supply_chain_rules: {
+      block_cisa_kev_active: true,
+      block_critical_vulnerabilities: true,
+      require_conclusive_dependency_audit: true
+    }
+  }
+});
+
+const RULE_BLOCK_KEYS = ['quality_rules', 'supply_chain_rules', 'provenance_rules', 'runtime_drift_rules'];
+const LIST_UNION_KEYS = ['required_controls', 'required_domains', 'required_evidence_types', 'mandatory_gate_breakers'];
+// Identity/governance fields always come from the governing (ratified) policy.
+const GOVERNANCE_KEYS = new Set(['level', 'name', 'intended_scope', 'risk_profile', 'policy_version', 'governance_status',
+  'decision_reference', 'approval_authority_class', 'governance', 'integrity', '_validation', '_override_metadata', 'provenance', 'rules',
+  '_policy_source', '_tightened_by_override']);
+
+const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
+const isSpecified = (v) => v !== undefined && v !== null && v !== 'UNSPECIFIED';
+const isLoosening = (key) => /^(allow|skip|disable|ignore|bypass)_/.test(key);
+
+/**
+ * Merges a single scalar rule so that the result is never weaker than either input.
+ *  - min_* / minimum_* numbers: higher wins          - max_* / *_max_* numbers: lower wins
+ *  - require_* / block_* / other booleans: true wins - allow_* / skip_* booleans: false wins
+ *  - anything else: the governing (base) value wins when specified
+ */
+function tightenScalar(key, base, over) {
+  if (!isSpecified(over)) return base;
+  if (!isSpecified(base)) {
+    // Nothing governed yet: an override may introduce a constraint, but never a permission.
+    if (typeof over === 'boolean' && isLoosening(key)) return false;
+    return over;
+  }
+  if (typeof base === 'boolean' || typeof over === 'boolean') {
+    const b = base === true, o = over === true;
+    return isLoosening(key) ? (b && o) : (b || o);
+  }
+  if (isNum(base) && isNum(over)) {
+    if (/^min(imum)?_/.test(key) || key === 'approval_roles_required') return Math.max(base, over);
+    if (/(^|_)max_/.test(key) || key === 'remediation_window_hours') return Math.min(base, over);
+    return base;
+  }
+  return base;
+}
+
+function tightenRuleBlock(base, over) {
+  const b = (base && typeof base === 'object' && !Array.isArray(base)) ? base : null;
+  const o = (over && typeof over === 'object' && !Array.isArray(over)) ? over : null;
+  if (!b && !o) return base === undefined ? null : base;
+  const out = { ...(b || {}) };
+  for (const [k, v] of Object.entries(o || {})) out[k] = tightenScalar(k, out[k], v);
+  return out;
+}
+
+/**
+ * Returns a policy that is at least as strict as `base` and at least as strict as `override`.
+ * The override can never lower a minimum, drop a required control, re-enable unexecuted
+ * controls or change the policy's identity/governance metadata.
+ */
+function tightenPolicy(base, override) {
+  const result = JSON.parse(JSON.stringify(base || {}));
+  if (!override || typeof override !== 'object') return result;
+  const src = { ...override, ...((override.rules && typeof override.rules === 'object') ? override.rules : {}) };
+
+  for (const [key, value] of Object.entries(src)) {
+    if (GOVERNANCE_KEYS.has(key)) continue;
+    if (LIST_UNION_KEYS.includes(key)) {
+      if (Array.isArray(value)) {
+        const current = Array.isArray(result[key]) ? result[key] : [];
+        result[key] = Array.from(new Set([...current, ...value]));
+      }
+      continue;
+    }
+    if (RULE_BLOCK_KEYS.includes(key)) {
+      result[key] = tightenRuleBlock(result[key], value);
+      continue;
+    }
+    result[key] = tightenScalar(key, result[key], value);
+  }
+  return result;
+}
+
+/**
+ * Builds the governing policy for a level: ratified matrix (or the default template only
+ * when the ratified matrix lacks that level) + engine safety floors + tighten-only override.
+ */
+function buildEffectivePolicy(level, customPolicyOverride = null) {
   if (!VALID_GATE_LEVELS.includes(level)) {
     throw new Error(`[Gate Policy Resolver] Invalid Gate Level: "${level}". Allowed levels: ${VALID_GATE_LEVELS.join(', ')}`);
   }
-
-  const { levels, defaultPolicies } = loadPolicyAssets();
-  const defaultPolicy = JSON.parse(JSON.stringify(defaultPolicies[level])); // Deep copy to prevent template mutation
-
-  if (!defaultPolicy) {
-    throw new Error(`[Gate Policy Resolver] No default policy template registered for level: "${level}".`);
+  const ratified = loadRatifiedPolicies();
+  let base;
+  let source;
+  if (ratified && ratified[level]) {
+    base = JSON.parse(JSON.stringify(ratified[level]));
+    source = 'RATIFIED_MATRIX';
+  } else {
+    const { defaultPolicies } = loadPolicyAssets();
+    if (!defaultPolicies[level]) {
+      throw new Error(`[Gate Policy Resolver] No default policy template registered for level: "${level}".`);
+    }
+    base = JSON.parse(JSON.stringify(defaultPolicies[level]));
+    source = 'DEFAULT_TEMPLATE';
   }
 
-  let resolvedPolicy;
+  let policy = tightenPolicy(base, LEVEL_SAFETY_FLOORS[level]);
+  const tightened = !!customPolicyOverride;
+  if (customPolicyOverride) policy = tightenPolicy(policy, customPolicyOverride);
+  policy._policy_source = source;
+  policy._tightened_by_override = tightened;
+  return policy;
+}
+
+/**
+ * Resolves a Gate Policy for a target level.
+ *
+ * The ratified matrix is the base. A custom override can only tighten it (deep, rule by
+ * rule); it can never fall back to the unratified default templates or relax thresholds.
+ *
+ * @param {string} level 'C1' | 'C2' | 'C3' | 'C4' | 'C5' | 'C6'
+ * @param {Object} [customPolicyOverride] Optional tighten-only policy override object
+ * @returns {Object} Resolved and validated Gate Policy
+ */
+function resolveGatePolicy(level, customPolicyOverride = null) {
+  const resolvedPolicy = buildEffectivePolicy(level, customPolicyOverride);
 
   if (customPolicyOverride) {
-    const overrideRules = customPolicyOverride.rules || customPolicyOverride;
-    resolvedPolicy = {
-      ...defaultPolicy,
-      ...customPolicyOverride,
-      policy_version: customPolicyOverride.policy_version || `${defaultPolicy.policy_version}-custom`,
-      governance_status: customPolicyOverride.governance_status || 'CUSTOM_OVERRIDE_POLICY',
-      decision_reference: customPolicyOverride.decision_reference || 'CUSTOM_CONFIGURED',
-      _override_metadata: {
-        applied_at: new Date().toISOString(),
-        provenance: customPolicyOverride.provenance || 'PROJECT_OVERRIDE'
-      }
+    resolvedPolicy._override_metadata = {
+      applied_at: new Date().toISOString(),
+      mode: 'TIGHTEN_ONLY',
+      provenance: (customPolicyOverride && customPolicyOverride.provenance) || 'PROJECT_OVERRIDE'
     };
-
-    // Apply rule overrides if passed
-    for (const key of Object.keys(overrideRules)) {
-      if (key !== 'rules' && key !== 'governance') {
-        resolvedPolicy[key] = overrideRules[key];
-      }
-    }
-  } else {
-    resolvedPolicy = defaultPolicy;
   }
 
   // Populate rules sub-object for backward compatibility
@@ -87,6 +223,8 @@ function resolveGatePolicy(level, customPolicyOverride = null) {
     approval_roles_required: resolvedPolicy.approval_roles_required,
     remediation_window_hours: resolvedPolicy.remediation_window_hours,
     post_verification_required: resolvedPolicy.post_verification_required,
+    minimum_executed_weight_ratio: resolvedPolicy.minimum_executed_weight_ratio,
+    require_scan_integrity: resolvedPolicy.require_scan_integrity,
     quality_rules: resolvedPolicy.quality_rules || null,
     supply_chain_rules: resolvedPolicy.supply_chain_rules || null,
     provenance_rules: resolvedPolicy.provenance_rules || null,
@@ -122,7 +260,11 @@ function resolveGatePolicy(level, customPolicyOverride = null) {
 
 module.exports = {
   VALID_GATE_LEVELS,
+  LEVEL_SAFETY_FLOORS,
   loadPolicyAssets,
+  loadRatifiedPolicies,
+  tightenPolicy,
+  buildEffectivePolicy,
   resolveGatePolicy,
   validateGatePolicy
 };

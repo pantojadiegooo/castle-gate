@@ -17,6 +17,7 @@ const crypto = require('crypto');
 const { spawnSync } = require('child_process');
 
 const gate = require('../castle-gate/index');
+const evidenceHelpers = require('./helpers/complete-evidence.cjs');
 const { verifyAssuranceArtifact } = require('../castle-gate/verifier/castle-verify');
 const { verifyReleaseCertificate } = require('../castle-gate/engine/release-authorizer');
 const { createDsseEnvelope, createInTotoStatement } = require('../castle-gate/crypto/dsse');
@@ -120,9 +121,9 @@ describe('Castle Gate — Adversarial verification (findings 10–14)', () => {
   });
 
   it('control: the real engine certificate (scan with key) verifies with --key and --commit', () => {
-    const passDir = path.join(workDir, 'empty-project');
-    fs.mkdirSync(passDir, { recursive: true });
-    const scan = gate.runNativeScan(passDir);
+    // Complete evidence: since the fail-closed engine hardening an empty directory earns no certificate.
+    const passDir = evidenceHelpers.makeCleanSourceDir('castle-verify-pass-');
+    const scan = evidenceHelpers.cleanCompleteScan(passDir);
     const exec = gate.executeCastleGate({
       target_system: { name: 'owner/repo', environment: 'production', source_dir: passDir },
       gate_level: 'C1',

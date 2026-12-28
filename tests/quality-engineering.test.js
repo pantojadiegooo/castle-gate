@@ -12,6 +12,7 @@ const __dirname = path.dirname(__filename);
 
 const require = createRequire(import.meta.url);
 const gate = require('../castle-gate/index');
+const evidenceHelpers = require('./helpers/complete-evidence.cjs');
 const cqs = require('../cqs/index');
 const { CoverageAdapter } = require('../castle-gate/evidence/adapters/coverage-adapter');
 const { CastleDuplicationProbe } = require('../castle-gate/analyzers/duplication-probe');
@@ -568,9 +569,10 @@ describe('Castle Gate — Quality Engineering Verification Suite', () => {
   // =========================================================================
 
   it('25. Criptografía Firma Válida: castle-verify confirma exit code 0 y status VALID', () => {
-    const passDir = path.resolve('test/fixtures/pass-project');
+    // Clean source + complete evidence (a non-existent/empty directory can no longer PASS).
+    const scanResult = evidenceHelpers.cleanCompleteScan();
+    const passDir = scanResult.dir;
     const keyPair = generateKeyPair();
-    const scanResult = gate.runNativeScan(passDir);
 
     const execution = gate.executeCastleGate({
       target_system: { name: 'PassProject', environment: 'production', source_dir: passDir },
@@ -601,9 +603,10 @@ describe('Castle Gate — Quality Engineering Verification Suite', () => {
   });
 
   it('26. Criptografía Firma Inválida / Alterada: Rechazo con status INVALID ante tampering', () => {
-    const passDir = path.resolve('test/fixtures/pass-project');
+    // Clean source + complete evidence (a non-existent/empty directory can no longer PASS).
+    const scanResult = evidenceHelpers.cleanCompleteScan();
+    const passDir = scanResult.dir;
     const keyPair = generateKeyPair();
-    const scanResult = gate.runNativeScan(passDir);
 
     const execution = gate.executeCastleGate({
       target_system: { name: 'PassProject', environment: 'production', source_dir: passDir },
@@ -635,9 +638,10 @@ describe('Castle Gate — Quality Engineering Verification Suite', () => {
   });
 
   it('27. Criptografía Clave Revocada: Rechazo inmediato por revocation manifest', () => {
-    const passDir = path.resolve('test/fixtures/pass-project');
+    // Clean source + complete evidence (a non-existent/empty directory can no longer PASS).
+    const scanResult = evidenceHelpers.cleanCompleteScan();
+    const passDir = scanResult.dir;
     const keyPair = generateKeyPair();
-    const scanResult = gate.runNativeScan(passDir);
 
     const execution = gate.executeCastleGate({
       target_system: { name: 'PassProject', environment: 'production', source_dir: passDir },
@@ -778,9 +782,10 @@ describe('Castle Gate — Quality Engineering Verification Suite', () => {
   });
 
   it('32. Comportamiento Idéntico sin Quality Policy: Proyecto limpio pasa Gate C1 sin vetos de calidad', () => {
-    const passDir = path.resolve('test/fixtures/pass-project');
+    // Clean source + complete evidence (a non-existent/empty directory can no longer PASS).
+    const scanResult = evidenceHelpers.cleanCompleteScan();
+    const passDir = scanResult.dir;
     const keyPair = generateKeyPair();
-    const scanResult = gate.runNativeScan(passDir);
 
     // Evaluation with default ratified C1 policy (no quality_rules overrides)
     const execution = gate.executeCastleGate({
