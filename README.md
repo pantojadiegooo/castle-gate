@@ -61,26 +61,72 @@ npm install -g @grupo-castillo/castle-gate
 
 ### 1. Generate Signing Keypair
 ```bash
-castle-gate keygen --output-dir ./.castle --project "MyProject"
-# Outputs: ./.castle/MyProject-private.pem and ./.castle/MyProject-public.pem
+castle-gate keygen --output-dir ./keys --project "MyProject"
+# Outputs: ./keys/MyProject-private.pem (mode 0600) and ./keys/MyProject-public.pem
+# Existing key files are never overwritten (exit 3).
 ```
 
 ### 2. Scan & Sign Local Release [Level C2]
 ```bash
 castle-gate scan \
-  --dir ./src \
+  --dir . \
   --level C2 \
   --project "PaymentService" \
-  --commit "1234567890abcdef1234567890abcdef12345678" \
-  --key ./.castle/MyProject-private.pem \
+  --commit "$(git rev-parse HEAD)" \
+  --key ./keys/MyProject-private.pem \
   --output-dir ./.castle
 ```
 *Outputs:*
 * `.castle/evidence.json` (Bound Evidence Package with DSSE in-toto Attestation)
-* `.castle/release-certificate.json` (Cryptographically Signed Release Authorization)
+* `.castle/release-certificate.json` (Signed Release Authorization — only when the decision is `PASSED`)
+* `.castle/reevaluation-package.json` (Signed input for `castle-gate reevaluate`; written when `--key` is given)
 * `.castle/sarif.json` (OASIS SARIF v2.1.0 Report)
 * `.castle/sbom-cyclonedx.json` (CycloneDX v1.5 JSON SBOM)
 * `.castle/compliance-report.html` (Self-contained Audit Report)
+
+**The CLI is strict and fail-closed:**
+
+* **The level is explicit.** `scan`, `evaluate` and `reevaluate` require `--level C1..C6`. `scan` also accepts the `default_level` of an operator `--config` file. There is no implicit default level. A `.castlegaterc.json` inside the scanned repository can raise the level, never set or lower it. An invalid level exits 3.
+* **Arguments are validated.** An unknown command or flag (for example `--levle C6`), a flag without its value, a non-numeric or out-of-range number, a repeated flag or a stray argument exits 3. Running `castle-gate` with no command prints the usage on stderr and exits 3.
+* **Signing never uses a throwaway key.** `--sign` and `--attest` require `--key <private.pem>`. A missing key file, a public key passed as `--key`, or a `--pubkey` that does not match it exits 3.
+* **`--commit` must be what was scanned.** When `--dir` is inside a git repository, `--commit` must be the full 40/64-hex SHA of `HEAD`. A mismatch, an abbreviated SHA or an unreadable `HEAD` (e.g. git's *dubious ownership* check in containers) exits 3. Outside git, the commit is recorded as unverified in `scan_integrity.commit_verification`, and the scan cannot pass at C4 and above.
+* **Supply-chain errors are evidence.** `supply_chain_evidence.dependency_audit` is `{status, tool, reason}` with `status` `PASS | FAIL | N/A | INCONCLUSIVE | UNEXECUTED`. `N/A` only means there is no dependency manifest. A `package.json` without `package-lock.json`/`npm-shrinkwrap.json`, an unsupported or malformed lockfile, offline mode with locked dependencies, an OSV error or an `INCONCLUSIVE` adapter result are all `INCONCLUSIVE`, which cannot pass at C4 and above. An unavailable CISA KEV catalog sets `supply_chain_evidence.cisa_kev.catalog_available=false`. A build-provenance failure is recorded in `scan_integrity.provenance_error` and marks the scan incomplete, which is never a pass.
+* **Diagnostics go to stderr:** configuration warnings (`[CONFIG WARNING]`, e.g. keys dropped from a repository config), the resolved level and an `[EVIDENCE]` summary of measured weight, unexecuted controls, scan integrity and dependency audit.
+
+### Reevaluating a signed package against new threat intelligence
+```bash
+castle-gate reevaluate \
+  --package ./.castle/reevaluation-package.json \
+  --level C4 \
+  --key ./keys/MyProject-public.pem \
+  --block-kev
+```
+The package must carry an Ed25519 signature that verifies against the operator key (`--key` or `--trust-anchor`; `--revocations`/`--revocation-key` are honoured). Unsigned, forged or tampered packages are rejected with exit 1. A missing key or level exits 3, and so does a package without a complete CQS result (a verdict is never invented). Any policy embedded in the package is ignored: policy comes only from `--level` and the operator's flags, which can only tighten the ratified matrix. The package's signed scan integrity, CQS result and evidence feed the decision.
+
+### Evaluating pre-collected evidence
+`castle-gate evaluate --evidence <file.json> --level <C1..C6> [--commit <sha>] [--policy <policy.json>]`. `--policy` must be JSON. It is merged **tighten-only** on top of the ratified matrix, so it can never lower a minimum or drop a required control.
+
+### Verifying with `castle-gate`
+`castle-gate verify-cert --cert <release-certificate.json> --key <public.pem>` is always a release-authorization check. `castle-gate verify --type evidence|runtime-snapshot|attestation --artifact <file> --key <public.pem>` checks other artifact kinds (never a release authorization). Both accept `--trust-anchor`, `--require-trust-anchor`, `--revocations`, `--revocation-key`, `--require-revocation-check`, `--commit`, `--policy-hash`, `--report`, `--sarif`, `--sbom`, `--subject` and `--transparency`, with the same semantics as `castle-verify` below.
+
+### GitHub Action
+```yaml
+- uses: actions/checkout@v4
+- uses: grupo-castillo/castle-gate@<full-commit-sha>
+  id: gate
+  with:
+    level: C4                     # required: C1..C6, anything else fails the step (exit 3)
+    directory: .
+    output-dir: .castle
+    environment: production
+    project-name: my-service
+    # commit: defaults to github.sha and must equal HEAD of the checkout
+    # signing-key: path to an Ed25519 private key PEM (optional)
+    # offline: 'false'
+- run: echo "decision=${{ steps.gate.outputs.gate-decision }} score=${{ steps.gate.outputs.cqs-score }}"
+  if: always()
+```
+The action runs `castle-gate/cli/action.js`. It reads the `INPUT_*` variables, runs `scan`, writes the outputs `gate-decision`, `cqs-score`, `exit-code` and `certificate-path` to `$GITHUB_OUTPUT` (heredoc format with random delimiters), and exits with the gate exit code. The step succeeds **only** when the decision is `PASSED`. Invalid inputs, an unreadable git `HEAD` and crashes exit 3 with `gate-decision=ERROR`.
 
 ### 3. Independently Verify Release Offline (`castle-verify`)
 Downstream consumers or air-gapped deployment gates can verify authenticity. `castle-verify` is fail-closed: a certificate is **VALID** only if
@@ -122,7 +168,7 @@ castle-verify \
 Other artifact kinds must be named explicitly with `--type evidence | runtime-snapshot | attestation` (DSSE). They can be VALID as authentic artifacts but are never reported as a release authorization.
 
 ### Governed waivers
-A waiver is honored only when the scan receives an operator-supplied Approver Trust Ring (`trust_ring`: an `ApproverTrustRing` or a path to its JSON) and the waiver has a valid future ISO-8601 `expires_at` (at most 365 days after `approved_at`) and an Ed25519 signature from a ring approver whose role covers the control. Without a trust ring every waiver is rejected and logged, never applied.
+A waiver is honored only when the scan receives an operator-supplied Approver Trust Ring (CLI: `castle-gate scan --waivers <waivers.json> --trust-ring <ring.json>`; API: `trust_ring` as an `ApproverTrustRing` or a path to its JSON — never read from the scanned repository's configuration) and the waiver has a valid future ISO-8601 `expires_at` (at most 365 days after `approved_at`) and an Ed25519 signature from a ring approver whose role covers the control. Without a trust ring every waiver is rejected and logged, never applied.
 
 ---
 
@@ -130,10 +176,12 @@ A waiver is honored only when the scan receives an operator-supplied Approver Tr
 
 | Exit Code | Gate Decision State | Meaning |
 |:---:|---|---|
-| **`0`** | `PASSED` / `VALID` | **Release Authorized / Cryptographically Authenticated.** |
-| **`1`** | `BLOCKED` / `INVALID` | **Release Vetoed / Verification Failure (Tampering / Gate Breaker).** |
-| **`2`** | `REQUIRES_REMEDIATION` / `EVIDENCE_PENDING` | **Release Held (Score Deficit / Missing Sensor Evidence).** |
-| **`3`** | `CLI_ERROR` | **Configuration or Argument Error.** |
+| **`0`** | `PASSED` / `VALID` | **Release Authorized / Cryptographically Authenticated.** Never returned for any other decision. |
+| **`1`** | `BLOCKED` / `INVALID` | **Release Vetoed / Verification Failure (Tampering / Gate Breaker / forged reevaluation package).** |
+| **`2`** | `REQUIRES_REMEDIATION` / `EVIDENCE_PENDING` / `CONDITIONAL` | **Release Held (Score Deficit / Missing or Incomplete Evidence / Conditional approval).** |
+| **`3`** | `CLI_ERROR` | **Configuration or argument error:** no or unknown command, unknown flag, missing flag value, invalid level, `--sign` without `--key`, `--commit` ≠ `HEAD`, invalid action input. Also **any crash**: uncaught exceptions, unhandled promise rejections and non-numeric results. |
+
+`castle-gate help` and `castle-gate version` exit 0. Utility commands (`keygen`, `key-backup`, `key-restore`) exit 0 on success.
 
 ---
 

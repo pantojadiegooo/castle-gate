@@ -1,5 +1,5 @@
 name: 'Castle Security & Quality Gate'
-description: 'Deterministic Multi-Domain Quality & Security Gate for Software Releases (C1 to C6)'
+description: 'Deterministic Multi-Domain Quality & Security Gate for Software Releases (C1 to C6). Fails the step unless the gate decision is PASSED.'
 author: 'Grupo Castillo Engineering'
 branding:
   icon: 'shield'
@@ -7,11 +7,10 @@ branding:
 
 inputs:
   level:
-    description: 'Target Gate Policy level to enforce (C1, C2, C3, C4, C5, C6)'
+    description: 'Gate Policy level to enforce: C1, C2, C3, C4, C5 or C6. Required; there is no implicit default. Any other value fails the step (exit 3).'
     required: true
-    default: 'C2'
   directory:
-    description: 'Path to source code directory to scan'
+    description: 'Path to the source code directory to scan'
     required: false
     default: '.'
   output-dir:
@@ -25,17 +24,28 @@ inputs:
   project-name:
     description: 'Override target project name in audit reports'
     required: false
+  commit:
+    description: 'Commit SHA to bind the evidence to. Must equal HEAD of the scanned checkout (full SHA). Defaults to GITHUB_SHA.'
+    required: false
+    default: '${{ github.sha }}'
+  signing-key:
+    description: 'Optional path to an Ed25519 PRIVATE key (PEM) used to sign the certificate, evidence and reevaluation package. Never a throwaway key.'
+    required: false
+  offline:
+    description: 'Run in offline / air-gapped mode ("true" or "false"). Offline, a project with locked dependencies has an INCONCLUSIVE dependency audit and cannot pass at C4+.'
+    required: false
+    default: 'false'
 
 outputs:
   gate-decision:
-    description: 'Gate decision outcome: PASSED, BLOCKED, or REQUIRES_REMEDIATION'
+    description: 'Gate decision: PASSED, BLOCKED, REQUIRES_REMEDIATION, EVIDENCE_PENDING, CONDITIONAL, or ERROR (invalid input / crash)'
   cqs-score:
-    description: 'Calculated CQS score (0.00 to 100.00)'
+    description: 'Calculated CQS display score (0.00 to 100.00); empty when no scan ran'
   exit-code:
-    description: 'POSIX exit code (0, 1, 2)'
+    description: 'Exit code: 0 PASSED, 1 BLOCKED, 2 held (REQUIRES_REMEDIATION / EVIDENCE_PENDING / CONDITIONAL), 3 input/config error or crash'
   certificate-path:
-    description: 'Path to the generated release-certificate.json (if PASSED)'
+    description: 'Path to the generated release-certificate.json (only when PASSED)'
 
 runs:
   using: 'node20'
-  main: 'bin/castle-gate.js'
+  main: 'castle-gate/cli/action.js'
