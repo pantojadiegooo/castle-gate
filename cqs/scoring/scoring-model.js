@@ -221,6 +221,10 @@ function calculateGlobalScore(domainResults) {
   let totalAtomicNominalWeight = 0.0;
   let totalAtomicApplicableWeight = 0.0;
   let totalAtomicExcludedWeight = 0.0;
+  let totalAtomicUnexecutedWeight = 0.0;
+  let totalAtomicNaWeight = 0.0;
+  const unexecutedControlIds = [];
+  const unexecutedSubcriteria = [];
 
   for (const dr of domainResults) {
     totalNominalWeight += dr.nominal_weight;
@@ -236,10 +240,16 @@ function calculateGlobalScore(domainResults) {
     }
 
     for (const sr of dr.subcriteria) {
+      if (sr.status === STATUS_UNEXECUTED) unexecutedSubcriteria.push(sr.subcriterion_code);
       for (const cr of sr.controls) {
         totalAtomicNominalWeight += cr.nominal_weight;
-        if (cr.status === STATUS_NA || cr.status === STATUS_UNEXECUTED) {
+        if (cr.status === STATUS_UNEXECUTED) {
           totalAtomicExcludedWeight += cr.nominal_weight;
+          totalAtomicUnexecutedWeight += cr.nominal_weight;
+          unexecutedControlIds.push(cr.control_id);
+        } else if (cr.status === STATUS_NA) {
+          totalAtomicExcludedWeight += cr.nominal_weight;
+          totalAtomicNaWeight += cr.nominal_weight;
         } else if (cr.is_applicable) {
           totalAtomicApplicableWeight += cr.nominal_weight;
         }
@@ -257,6 +267,12 @@ function calculateGlobalScore(domainResults) {
     displayScore = Math.round((rawScore + Number.EPSILON) * 100) / 100;
   }
 
+  // Fail-closed completeness: a single UNEXECUTED control means the evaluation cycle is
+  // incomplete. (Previously only a fully unexecuted DOMAIN counted, so evidence for one
+  // control per domain was enough to hide every missing control from the verdict.)
+  const hasUnexecutedControls = unexecutedControlIds.length > 0;
+  const ratio = (part) => (totalAtomicNominalWeight > 0 ? part / totalAtomicNominalWeight : 0);
+
   return {
     cqs_raw_score: rawScore,
     cqs_display_score: displayScore,
@@ -266,7 +282,17 @@ function calculateGlobalScore(domainResults) {
     total_atomic_nominal_weight: totalAtomicNominalWeight,
     total_atomic_applicable_weight: totalAtomicApplicableWeight,
     total_atomic_excluded_weight: totalAtomicExcludedWeight,
-    has_unexecuted_components: hasUnexecuted,
+    total_atomic_unexecuted_weight: totalAtomicUnexecutedWeight,
+    total_atomic_na_weight: totalAtomicNaWeight,
+    // Share of the nominal CQS weight that was actually measured (PASS/FAIL), 0..1.
+    executed_applicable_weight_ratio: ratio(totalAtomicApplicableWeight),
+    // Share of the nominal CQS weight that was evaluated at all (PASS/FAIL/N/A), 0..1.
+    executed_weight_ratio: ratio(totalAtomicApplicableWeight + totalAtomicNaWeight),
+    has_unexecuted_domains: hasUnexecuted,
+    has_unexecuted_controls: hasUnexecutedControls,
+    has_unexecuted_components: hasUnexecuted || hasUnexecutedControls,
+    unexecuted_control_ids: unexecutedControlIds,
+    unexecuted_subcriteria: unexecutedSubcriteria,
     domains: domainResults
   };
 }

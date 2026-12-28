@@ -101,7 +101,9 @@ describe('Castle Gate — CLI Reevaluation & Offline Integration', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('should return 0 when reevaluating a clean package without violations', async () => {
+  // Fail closed: this package carries no CQS result and no scan-integrity evidence, so it can
+  // no longer be authorized by reevaluation (previously an empty package defaulted to PASS).
+  it('should not authorize reevaluation of a package without complete CQS and scan evidence', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'castle-gate-reeval-clean-'));
     const packagePath = path.join(tmpDir, 'evidence-pkg-clean.json');
     const mockPackage = {
@@ -128,7 +130,7 @@ describe('Castle Gate — CLI Reevaluation & Offline Integration', () => {
       '--json'
     ]);
 
-    assert.strictEqual(exitCode, 0);
+    assert.notStrictEqual(exitCode, 0);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 });

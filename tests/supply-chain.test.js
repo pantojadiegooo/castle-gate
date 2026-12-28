@@ -24,6 +24,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 
 const gate = require('../castle-gate/index');
+const evidenceHelpers = require('./helpers/complete-evidence.cjs');
 const { calculateRiskPriority, normalizeCvss, calculateContextFactor, PRIORITY_P1, PRIORITY_P2, PRIORITY_P3, PRIORITY_P4 } = require('../castle-gate/evidence/risk-priority-calculator');
 const { SupplyChainCache, FRESHNESS_STATUS_FRESH, FRESHNESS_STATUS_STALE, FRESHNESS_STATUS_UNAVAILABLE } = require('../castle-gate/evidence/supply-chain-cache');
 const { CisaKevAdapter } = require('../castle-gate/evidence/adapters/cisa-kev-adapter');
@@ -424,25 +425,15 @@ resource "aws_security_group" "allow_ssh" {
   // 9. GATE DECISION ENGINE (STEP 3.5 INTEGRATION)
   // ---------------------------------------------------------------------------
   describe('9. Gate Decision Engine Step 3.5 Integration', () => {
-    const mockCqsPass = {
-      specification_version: '1.1.0',
-      evaluation_id: 'EVAL-TEST-001',
-      summary: {
-        final_verdict: 'PASS_RELEASE',
-        cqs_raw_score: 95.0,
-        cqs_display_score: 95.0,
-        total_applicable_weight: 100,
-        total_excluded_weight: 0,
-        has_unexecuted_components: false
-      },
-      gate_breakers: { status: 'CLEARED', evaluated_gates: [] },
-      domains: []
-    };
+    // Complete evidence: an empty CQS result (domains: []) must never be PASSED (fail closed).
+    const mockCqsPass = evidenceHelpers.completeCqsResult('EVAL-TEST-001');
+    const scan_integrity = evidenceHelpers.completeScanIntegrity();
 
     it('should pass cleanly when CQS passes and supply chain rules are satisfied', () => {
       const decision = evaluateGateDecision({
         cqs_evaluation_result: mockCqsPass,
         gate_level: 'C2',
+        scan_integrity,
         policy_override: {
           supply_chain_rules: { max_p1_cves: 0 }
         },
@@ -460,6 +451,7 @@ resource "aws_security_group" "allow_ssh" {
       const decision = evaluateGateDecision({
         cqs_evaluation_result: mockCqsPass,
         gate_level: 'C2',
+        scan_integrity,
         policy_override: {
           supply_chain_rules: { max_p1_cves: 0 }
         },
@@ -490,6 +482,7 @@ resource "aws_security_group" "allow_ssh" {
       const decision = evaluateGateDecision({
         cqs_evaluation_result: mockCqsBreaker,
         gate_level: 'C2',
+        scan_integrity,
         policy_override: {
           supply_chain_rules: { max_p1_cves: 0 }
         }

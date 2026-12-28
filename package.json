@@ -19,7 +19,7 @@
     "action.yml"
   ],
   "scripts": {
-    "test": "node tests/provenance-attestations.test.js && node tests/supply-chain.test.js && node tests/reevaluation.test.js && node tests/quality-engineering.test.js && node tests/runtime-verification.test.js",
+    "test": "node tests/provenance-attestations.test.js && node tests/supply-chain.test.js && node tests/reevaluation.test.js && node tests/quality-engineering.test.js && node tests/runtime-verification.test.js && node tests/adversarial-engine.test.js",
     "test:provenance": "node tests/provenance-attestations.test.js",
     "test:supply-chain": "node tests/supply-chain.test.js",
     "test:reevaluation": "node tests/reevaluation.test.js",

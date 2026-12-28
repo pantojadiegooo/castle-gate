@@ -14,7 +14,7 @@ const fs = require('fs');
 const crypto = require('crypto');
 
 const cqs = require('../cqs');
-const { resolveGatePolicy, loadPolicyAssets, validateGatePolicy, VALID_GATE_LEVELS } = require('./policy/policy-resolver');
+const { resolveGatePolicy, buildEffectivePolicy, tightenPolicy, loadPolicyAssets, validateGatePolicy, VALID_GATE_LEVELS } = require('./policy/policy-resolver');
 const { createPolicyArtifact, verifyPolicyArtifact } = require('./policy/policy-artifact');
 const { createWaiver, validateWaiver, applyWaivers } = require('./policy/waiver-manager');
 const { evaluateGateDecision, GATE_VERSION } = require('./engine/gate-decision-engine');
@@ -127,12 +127,18 @@ function executeCastleGate(params) {
     scanner_metadata = {}
   } = params;
 
-  // Step 1: Discover / Load Physical Evidence Ledger from output_dir (if exists)
+  // Step 1: Discover / Load Physical Evidence Ledger from output_dir (if exists).
+  // The scanned repository must not be able to choose (or pre-seed) the ledger: an output
+  // directory inside the target source tree is never trusted as a ledger source.
   const ledgerPath = output_dir ? path.join(output_dir, 'ledger.json') : null;
   let ledger = null;
+  let ledgerTrust = ledgerPath ? 'TRUSTED_OUTPUT_DIRECTORY' : 'NONE';
   let effectivePreviousEval = params.previous_evaluation || null;
 
-  if (ledgerPath) {
+  if (ledgerPath && isPathInside(target_system && target_system.source_dir, output_dir)) {
+    ledgerTrust = 'IGNORED_INSIDE_SCANNED_TARGET';
+    ledger = new EvidenceLedger();
+  } else if (ledgerPath) {
     ledger = EvidenceLedger.loadFromFile(ledgerPath);
     if (!effectivePreviousEval && ledger.entries.length > 0) {
       const lastEntry = ledger.entries[ledger.entries.length - 1];
@@ -196,23 +202,19 @@ function executeCastleGate(params) {
     gate_evidence: gate_evidence || {}
   });
 
-  // Step 5: Resolve Effective Policy (Using active Ratified Matrix if no override passed)
-  let effectivePolicy = policy_override;
-  if (!effectivePolicy) {
-    const ratifiedPath = path.join(__dirname, 'policy', 'CASTLE-GATE-POLICY-MATRIX-RATIFIED.json');
-    if (fs.existsSync(ratifiedPath)) {
-      const ratifiedData = JSON.parse(fs.readFileSync(ratifiedPath, 'utf8'));
-      if (ratifiedData.policies && ratifiedData.policies[gate_level]) {
-        effectivePolicy = ratifiedData.policies[gate_level];
-      }
-    }
-  }
+  // Step 5: Resolve Effective Policy. The ratified matrix for the level is ALWAYS the base;
+  // a caller/flag override is deep-merged on top and may only tighten it (never falls back
+  // to the unratified default templates, never lowers a minimum or drops a required control).
+  const effectivePolicy = buildEffectivePolicy(gate_level, policy_override || null);
 
   // Step 6: Execute Gate Decision Engine
   const gateDecision = evaluateGateDecision({
     cqs_evaluation_result: cqsResult,
     gate_level: gate_level,
-    policy_override: effectivePolicy,
+    policy_override: policy_override || null,
+    scan_integrity: (gate_evidence && gate_evidence.scan_integrity !== undefined)
+      ? gate_evidence.scan_integrity
+      : (params.scan_integrity !== undefined ? params.scan_integrity : null),
     quality_evidence: params.quality_evidence || {
       coverage: params.coverage || null,
       duplication: (gate_evidence && gate_evidence.duplication_metrics) ? { metrics: gate_evidence.duplication_metrics, gate_evidence } : null,
@@ -356,8 +358,25 @@ function executeCastleGate(params) {
     sbom: cycloneDxSbom,
     framework_alignment: frameworkAlignment,
     applied_waivers: appliedWaiversInfo,
+    effective_policy: effectivePolicy,
+    ledger_trust: ledgerTrust,
     exit_code: exitCode
   };
+}
+
+/**
+ * True when `child` resolves to `parent` or somewhere below it (symlinks resolved when present).
+ */
+function isPathInside(parent, child) {
+  if (!parent || !child) return false;
+  const real = (p) => {
+    const abs = path.resolve(p);
+    try { return fs.realpathSync(abs); } catch (e) {
+      try { return path.join(fs.realpathSync(path.dirname(abs)), path.basename(abs)); } catch (e2) { return abs; }
+    }
+  };
+  const rel = path.relative(real(parent), real(child));
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
 module.exports = {
@@ -367,6 +386,8 @@ module.exports = {
   // Gate Components
   evaluateGateDecision,
   resolveGatePolicy,
+  buildEffectivePolicy,
+  tightenPolicy,
   validateGatePolicy,
   loadPolicyAssets,
   createPolicyArtifact,

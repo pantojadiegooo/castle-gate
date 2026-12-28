@@ -40,6 +40,8 @@ const DEFAULT_LIMITS = {
 class CastleDuplicationProbe extends BaseAnalyzer {
   constructor() {
     super('CastleDuplicationProbe', '1.0.1');
+    // Caps its own file count (analysis_complete/limit_reached) below the global guard limit.
+    this.selfManagedFileLimit = true;
   }
 
   /**
