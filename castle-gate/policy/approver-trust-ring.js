@@ -84,8 +84,15 @@ class ApproverTrustRing {
       throw new Error('[Trust Ring] Approver must contain identity.name and identity.role');
     }
 
-    let pubKeyObj = crypto.createPublicKey(approver.public_key_pem);
-    const keyId = approver.key_id || deriveKeyId(pubKeyObj);
+    const pubKeyObj = crypto.createPublicKey(approver.public_key_pem);
+    if (pubKeyObj.asymmetricKeyType !== 'ed25519') {
+      throw new Error(`[Trust Ring] Approver key must be ed25519 (got "${pubKeyObj.asymmetricKeyType}")`);
+    }
+    // key_id is always the fingerprint of the registered key; a mismatching claim is rejected.
+    const keyId = deriveKeyId(pubKeyObj);
+    if (approver.key_id && approver.key_id !== keyId) {
+      throw new Error(`[Trust Ring] Declared key_id "${approver.key_id}" does not match the approver public key fingerprint "${keyId}"`);
+    }
 
     const now = new Date();
     const validFrom = (approver.validity && approver.validity.valid_from) || now.toISOString();
@@ -167,8 +174,35 @@ class ApproverTrustRing {
   }
 }
 
+/**
+ * Resolves the trust ring used to validate waivers. Accepts an ApproverTrustRing instance,
+ * a plain exported trust-ring object ({ approvers: [...] }) or a path to a trust-ring JSON
+ * file supplied by the OPERATOR (never by the scanned repository). Returns null when no
+ * ring is configured, in which case every waiver is rejected (fail-closed).
+ *
+ * @param {ApproverTrustRing|Object|string|null} candidate
+ * @returns {ApproverTrustRing|null}
+ */
+function resolveApproverTrustRing(candidate) {
+  if (!candidate) return null;
+  if (candidate instanceof ApproverTrustRing) return candidate;
+  if (typeof candidate === 'string') {
+    if (!fs.existsSync(candidate)) {
+      throw new Error(`[Trust Ring] Approver trust ring file not found: ${candidate}`);
+    }
+    const data = JSON.parse(fs.readFileSync(candidate, 'utf8'));
+    return new ApproverTrustRing(Array.isArray(data.approvers) ? data.approvers : [], data);
+  }
+  if (typeof candidate === 'object' && Array.isArray(candidate.approvers)) {
+    if (typeof candidate.findApprover === 'function') return candidate;
+    return new ApproverTrustRing(candidate.approvers, candidate);
+  }
+  return null;
+}
+
 module.exports = {
   ROLE_HIERARCHY,
+  resolveApproverTrustRing,
   ApproverTrustRing,
   getRequiredRoleForControl,
   isRoleSufficient

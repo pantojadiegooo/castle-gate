@@ -673,11 +673,13 @@ describe('Castle Gate — Quality Engineering Verification Suite', () => {
         artifactPath: tempCertPath,
         publicKeyPem: keyPair.publicKeyPem,
         revocationManifestPath: tempRevPath,
+        revocationAuthorityPublicKeyPem: revAuthority.publicKeyPem,
         requireRevocationCheck: true
       });
 
       assert.strictEqual(verification.status, 'INVALID');
       assert.ok(verification.details.some(d => /revok/i.test(d)), 'Diagnostics must indicate key revocation');
+      assert.strictEqual(verification.metadata.trust_chain.key_revocation.status, 'REVOKED');
     } finally {
       if (fs.existsSync(tempRevPath)) fs.unlinkSync(tempRevPath);
       if (fs.existsSync(tempCertPath)) fs.unlinkSync(tempCertPath);

@@ -855,6 +855,7 @@ describe('Castle Gate — Phase 3: Provenance, Attestations & Transparency Suite
         // 1. Verify with matching subject
         const validRes = verifyAssuranceArtifact({
           artifactPath: tempEnvelope,
+          artifactType: 'attestation',
           publicKeyPem: keys.publicKeyPem,
           subjectPath: tempSubject
         });
@@ -866,6 +867,7 @@ describe('Castle Gate — Phase 3: Provenance, Attestations & Transparency Suite
         fs.writeFileSync(tempSubject, 'TAMPERED_COMPILATION_OUTPUT');
         const invalidRes = verifyAssuranceArtifact({
           artifactPath: tempEnvelope,
+          artifactType: 'attestation',
           publicKeyPem: keys.publicKeyPem,
           subjectPath: tempSubject
         });
@@ -896,6 +898,7 @@ describe('Castle Gate — Phase 3: Provenance, Attestations & Transparency Suite
 
         const res = verifyAssuranceArtifact({
           artifactPath: tempEnvelope,
+          artifactType: 'attestation',
           publicKeyPem: keys.publicKeyPem,
           transparencyReceiptPath: tempReceipt
         });
@@ -1218,10 +1221,13 @@ describe('Castle Gate — Phase 3: Provenance, Attestations & Transparency Suite
 
       // 1. Positive: when commit_sha is provided or resolved, both bound_evidence and release_certificate must match it
       const scanResult = gate.runNativeScan(mockDir);
+      // Verification is only meaningful for signed certificates checked against an operator key.
+      const bindKeys = gate.generateKeyPair();
       const execution = gate.executeCastleGate({
         target_system: { name: 'bind-test-app', environment: 'production', source_dir: mockDir },
         gate_level: 'C1',
         commit_sha: testCommitSha,
+        private_key_pem: bindKeys.privateKeyPem,
         raw_evidence: scanResult.raw_evidence,
         gate_evidence: scanResult.gate_evidence,
         detailed_findings: scanResult.detailed_findings
@@ -1244,6 +1250,7 @@ describe('Castle Gate — Phase 3: Provenance, Attestations & Transparency Suite
 
       const verifyValid = gate.verifyAssuranceArtifact({
         artifactPath: certPath,
+        publicKeyPem: bindKeys.publicKeyPem,
         expectedCommit: testCommitSha
       });
       assert.strictEqual(verifyValid.status, 'VALID', 'Certificate verification with matching expectedCommit must be VALID');
@@ -1252,6 +1259,7 @@ describe('Castle Gate — Phase 3: Provenance, Attestations & Transparency Suite
       // 3. Negative test: asserting any different commit must fail-closed as INVALID
       const verifyTampered = gate.verifyAssuranceArtifact({
         artifactPath: certPath,
+        publicKeyPem: bindKeys.publicKeyPem,
         expectedCommit: 'ffffffffffffffffffffffffffffffffffffffff'
       });
       assert.strictEqual(verifyTampered.status, 'INVALID', 'Certificate verification with mismatching commit must fail-closed as INVALID');

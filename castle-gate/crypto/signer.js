@@ -79,7 +79,23 @@ function verifySignature(payload, signatureBase64, publicKeyPem) {
       pubKeyObj = publicKeyPem;
     }
 
+    // Algorithm pinning: only Ed25519 verification keys are accepted. Never let a
+    // caller-supplied key type (RSA/EC with implicit digests) change the scheme.
+    if (pubKeyObj.asymmetricKeyType !== 'ed25519') {
+      return {
+        valid: false,
+        error: `Unsupported verification key type "${pubKeyObj.asymmetricKeyType}" (only ed25519 is accepted).`,
+        canonical_sha256: digest
+      };
+    }
+
+    if (typeof signatureBase64 !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(signatureBase64)) {
+      return { valid: false, error: 'Signature is not valid base64.', canonical_sha256: digest };
+    }
     const signatureBuffer = Buffer.from(signatureBase64, 'base64');
+    if (signatureBuffer.length !== 64) {
+      return { valid: false, error: `Ed25519 signature must be 64 bytes (got ${signatureBuffer.length}).`, canonical_sha256: digest };
+    }
     const isValid = crypto.verify(null, canonicalBuffer, pubKeyObj, signatureBuffer);
 
     return {

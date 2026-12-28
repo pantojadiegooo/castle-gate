@@ -66,16 +66,22 @@ function createDsseEnvelope(statement, privateKeyPem, options = {}) {
 
 /**
  * Verifies a DSSE Envelope with a public key and returns the unpacked, authenticated statement.
- * 
+ *
+ * Security model: the `keyid` carried inside the envelope is attacker-controlled and purely
+ * advisory. Verification is bound exclusively to the caller-supplied (operator) public key:
+ * every signature entry is tried against that key and the returned `keyid` is always the
+ * fingerprint derived from the key that actually verified, never the envelope's claim.
+ *
  * @param {Object} envelope DSSE Envelope object
- * @param {string|crypto.KeyObject} publicKeyPem Ed25519 public key
- * @returns {Object} { valid: boolean, payload?: Object, error?: string, keyid?: string }
+ * @param {string|crypto.KeyObject} publicKeyPem Ed25519 public key (operator-supplied)
+ * @returns {Object} { valid: boolean, statement?: Object, error?: string, keyid?: string, claimed_keyid?: string|null }
  */
 function verifyDsseEnvelope(envelope, publicKeyPem) {
   if (!envelope || typeof envelope !== 'object') {
     return { valid: false, error: 'Invalid DSSE envelope format.' };
   }
-  if (!envelope.payloadType || !envelope.payload || !Array.isArray(envelope.signatures) || envelope.signatures.length === 0) {
+  if (typeof envelope.payloadType !== 'string' || typeof envelope.payload !== 'string' || !envelope.payload ||
+      !Array.isArray(envelope.signatures) || envelope.signatures.length === 0) {
     return { valid: false, error: 'Malformed DSSE envelope: missing payloadType, payload, or signatures.' };
   }
   if (!publicKeyPem) {
@@ -86,26 +92,24 @@ function verifyDsseEnvelope(envelope, publicKeyPem) {
     const payloadBuffer = Buffer.from(envelope.payload, 'base64');
     const paeBuffer = createPAE(envelope.payloadType, payloadBuffer);
 
-    let pubKeyObj = typeof publicKeyPem === 'string' ? crypto.createPublicKey(publicKeyPem) : publicKeyPem;
-    const expectedKeyId = deriveKeyId(pubKeyObj);
+    const pubKeyObj = typeof publicKeyPem === 'string' ? crypto.createPublicKey(publicKeyPem) : publicKeyPem;
+    if (pubKeyObj.asymmetricKeyType !== 'ed25519') {
+      return { valid: false, error: `Unsupported DSSE verification key type "${pubKeyObj.asymmetricKeyType}" (only ed25519 is accepted).` };
+    }
+    const verifiedKeyId = deriveKeyId(pubKeyObj);
 
     let matchedSignature = null;
     for (const sigEntry of envelope.signatures) {
-      if (!sigEntry.keyid || sigEntry.keyid === expectedKeyId) {
+      if (!sigEntry || typeof sigEntry.sig !== 'string') continue;
+      const sigBuffer = Buffer.from(sigEntry.sig, 'base64');
+      if (sigBuffer.length !== 64) continue;
+      if (crypto.verify(null, paeBuffer, pubKeyObj, sigBuffer)) {
         matchedSignature = sigEntry;
         break;
       }
     }
 
     if (!matchedSignature) {
-      // Fallback: test first signature
-      matchedSignature = envelope.signatures[0];
-    }
-
-    const sigBuffer = Buffer.from(matchedSignature.sig, 'base64');
-    const isValid = crypto.verify(null, paeBuffer, pubKeyObj, sigBuffer);
-
-    if (!isValid) {
       return {
         valid: false,
         error: 'DSSE signature verification failed (envelope payload tampered or incorrect public key).'
@@ -117,7 +121,8 @@ function verifyDsseEnvelope(envelope, publicKeyPem) {
     return {
       valid: true,
       error: null,
-      keyid: matchedSignature.keyid,
+      keyid: verifiedKeyId,
+      claimed_keyid: matchedSignature.keyid || null,
       payloadType: envelope.payloadType,
       statement: statementJson
     };

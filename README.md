@@ -83,14 +83,19 @@ castle-gate scan \
 * `.castle/compliance-report.html` (Self-contained Audit Report)
 
 ### 3. Independently Verify Release Offline (`castle-verify`)
-Downstream consumers or air-gapped deployment gates can verify authenticity:
+Downstream consumers or air-gapped deployment gates can verify authenticity. `castle-verify` is fail-closed: a certificate is **VALID** only if
+
+* it carries an Ed25519 signature over its RFC 8785 canonical payload, and that signature verifies against a key **you** supply (`--key` or `--trust-anchor`). Public keys or key ids embedded in the certificate are never trusted, and unsigned (digest-only) artifacts are always INVALID;
+* `authorization_status` is `AUTHORIZED_FOR_RELEASE` (a correctly signed `BLOCKED` certificate is INVALID);
+* it is inside its validity window: `issued_at` is not in the future (5-minute skew tolerance) and the signed `expires_at` has not passed (default 30 days; legacy certificates without `expires_at` expire 30 days after `issued_at`);
+* every requested binding is present and exact: `--commit` and `--policy-hash` fail when the certificate does not contain them;
+* with `--revocations` / `--require-revocation-check`, a revocation manifest signed by the authority key given in `--revocation-key` (which must differ from the signing key) shows the key is not revoked. A key revoked for `KEY_COMPROMISE` invalidates every certificate it signed, whatever its `issued_at`.
 
 ```bash
-# Basic Cryptographic Verification
+# Basic Cryptographic Verification (release authorization bound to an exact commit)
 castle-verify \
   --cert ./.castle/release-certificate.json \
   --key ./.castle/MyProject-public.pem \
-  --report ./.castle/compliance-report.html \
   --commit "1234567890abcdef1234567890abcdef12345678"
 
 # Strict Verification with Independent Trust Anchor & Revocation Enforcement
@@ -99,10 +104,25 @@ castle-verify \
   --trust-anchor ./trust-anchors.json \
   --require-trust-anchor \
   --revocations ./revocations.json \
-  --require-revocation-check
+  --revocation-key ./revocation-authority-public.pem \
+  --require-revocation-check \
+  --commit "1234567890abcdef1234567890abcdef12345678"
 
-# Output: [CERTIFICATE VALID] Evaluation EVAL-... authorized for release on "PaymentService" (Exit Code 0)
+# Verify signed evidence and its bound reports (authentic evidence, NOT a release authorization)
+castle-verify \
+  --type evidence \
+  --artifact ./.castle/evidence.json \
+  --key ./.castle/MyProject-public.pem \
+  --report ./.castle/compliance-report.html \
+  --sarif ./.castle/sarif.json
+
+# Output: VERDICT: [VALID] (Signed release authorization verified against operator key) (Exit Code 0)
 ```
+
+Other artifact kinds must be named explicitly with `--type evidence | runtime-snapshot | attestation` (DSSE). They can be VALID as authentic artifacts but are never reported as a release authorization.
+
+### Governed waivers
+A waiver is honored only when the scan receives an operator-supplied Approver Trust Ring (`trust_ring`: an `ApproverTrustRing` or a path to its JSON) and the waiver has a valid future ISO-8601 `expires_at` (at most 365 days after `approved_at`) and an Ed25519 signature from a ring approver whose role covers the control. Without a trust ring every waiver is rejected and logged, never applied.
 
 ---
 

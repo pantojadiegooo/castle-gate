@@ -150,7 +150,9 @@ function executeCastleGate(params) {
   const effectiveRawEvidence = { ...(raw_evidence || {}) };
   let appliedWaiversInfo = { waivedControls: [], expiredWaivers: [], rejectedWaivers: [] };
   if (waivers.length > 0) {
-    const waiverResult = applyWaivers(effectiveRawEvidence, waivers, new Date(), trust_ring);
+    // Waivers are honored only against an operator-supplied Approver Trust Ring (instance or file path).
+    // Without one, applyWaivers rejects every waiver (fail-closed).
+    const waiverResult = applyWaivers(effectiveRawEvidence, waivers, new Date(), require('./policy/approver-trust-ring').resolveApproverTrustRing(trust_ring));
     Object.assign(effectiveRawEvidence, waiverResult.updatedControls);
     appliedWaiversInfo = waiverResult;
   }
