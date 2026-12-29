@@ -70,6 +70,8 @@ Commands:
   key-backup             Encrypt and backup an Ed25519 private key using AES-256-GCM
   key-restore            Restore an Ed25519 private key from an encrypted backup
   attest                 Sign a manual-review attestation (reviewer key) for a manual-eligible control
+  seal                   Verifiable "Protegido por Castle Gate" seal: issue | verify | widget | page (seal --help)
+  report                 Client reports: monthly (signed HTML + JSON twin) | verify (report --help)
   version                Print version and CQS specification metadata
   help                   Print this message
 
@@ -1663,6 +1665,8 @@ function cmdEvaluate(args) {
  * @param {{onScanComplete?: Function}} [hooks] Programmatic hooks (used by the GitHub Action entry)
  */
 async function runCli(rawArgs, hooks = {}) {
+  if (Array.isArray(rawArgs) && rawArgs[0] === 'seal') return require('./seal-cmd').runSeal(rawArgs.slice(1).map(String), hooks);
+  if (Array.isArray(rawArgs) && rawArgs[0] === 'report') return require('./report-cmd').runReport(rawArgs.slice(1).map(String), hooks);
   const args = parseArgs(rawArgs);
 
   if (args.errors.length > 0) {
