@@ -19,6 +19,7 @@ const { AstProbe } = require('./ast-probe');
 const { GitHistoryProbe } = require('./git-history-probe');
 const { CastleDuplicationProbe } = require('./duplication-probe');
 const { DeployConfigProbe } = require('./deploy-config-probe');
+const { RenderedSiteProbe } = require('./rendered-site-probe');
 
 class AnalyzerOrchestrator {
   constructor(customProbes = null) {
@@ -28,6 +29,7 @@ class AnalyzerOrchestrator {
       new MaintainabilityProbe(),
       new AstProbe(),
       new GitHistoryProbe(),
+      new RenderedSiteProbe(),
       new CastleDuplicationProbe(),
       new DeployConfigProbe()
     ];
