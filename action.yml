@@ -57,6 +57,12 @@ inputs:
   live-path:
     description: 'Optional same-origin paths (one per line, max 5) observed with live besides the home page; replaces sitemap discovery.'
     required: false
+  trust-ring:
+    description: 'Optional operator Approver Trust Ring JSON (reviewer/approver Ed25519 keys and roles). Never taken from the scanned repository.'
+    required: false
+  attestations:
+    description: 'Optional JSON array of signed manual-review attestations (castle-gate attest). Requires trust-ring; only manual-eligible controls, time-boxed (<= 90 days), bound to the project and commit; never overrides an automated FAIL.'
+    required: false
 
 outputs:
   gate-decision:

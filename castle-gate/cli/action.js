@@ -88,9 +88,16 @@ function buildScanArgs(env = process.env) {
   // Live-site observation: opt-in only through the workflow input, never from repository config.
   const live = parseBooleanInput('live', readInput('live', env));
   const livePaths = readInput('live-path', env).split(/\r?\n/).map(v => v.trim()).filter(Boolean);
+  // Signed manual-review attestations + the operator Approver Trust Ring that authorizes reviewers.
+  const attestations = readInput('attestations', env);
+  const trustRing = readInput('trust-ring', env);
+  if (attestations && !trustRing) {
+    throw Object.assign(new Error('Input "attestations" requires input "trust-ring" (operator Approver Trust Ring).'), { exitCode: EXIT_CLI_ERROR });
+  }
 
   const checked = [['directory', directory], ['output-dir', outputDir], ['environment', environment], ['project-name', projectName], ['commit', commit], ['signing-key', signingKey],
-    ['lighthouse', lighthouse], ['crux', crux], ['site-url', siteUrl], ['report-max-age-hours', reportMaxAge], ...sarifList.map(v => ['sarif', v]), ...livePaths.map(v => ['live-path', v])];
+    ['lighthouse', lighthouse], ['crux', crux], ['site-url', siteUrl], ['report-max-age-hours', reportMaxAge],
+    ['attestations', attestations], ['trust-ring', trustRing], ...sarifList.map(v => ['sarif', v]), ...livePaths.map(v => ['live-path', v])];
   for (const [name, value] of checked) {
     if (/[\r\n\0]/.test(value)) throw Object.assign(new Error(`Input "${name}" contains control characters.`), { exitCode: EXIT_CLI_ERROR });
     if (value.startsWith('-')) throw Object.assign(new Error(`Input "${name}" may not start with "-".`), { exitCode: EXIT_CLI_ERROR });
@@ -108,6 +115,8 @@ function buildScanArgs(env = process.env) {
   if (reportMaxAge) argv.push('--report-max-age-hours', reportMaxAge);
   if (live) argv.push('--live');
   for (const v of livePaths) argv.push('--live-path', v);
+  if (trustRing) argv.push('--trust-ring', trustRing);
+  if (attestations) argv.push('--attestations', attestations);
   return { argv, level };
 }
 
