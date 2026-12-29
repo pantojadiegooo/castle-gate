@@ -1,7 +1,7 @@
 'use strict';
 const provenance=require('./provenance.cjs');
 const {render}=require('./render.cjs');
-const {approved,current}=require('./authorization.cjs');
+const {approved,ownerDispatch,current}=require('./authorization.cjs');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -88,8 +88,8 @@ async function discover() {
     if (!Array.isArray(prs) || prs.length === 100) throw new Error('PR discovery incomplete; manual intervention required');
     const shas = candidateShas(main.commit.sha,prs);
     const requested=process.env.APPROVED_SHA;
-    if (requested && (!shas.includes(requested) || !approved(requested,process.env)))
-      throw new Error('Approval requires a current candidate, owner account and fresh manual run');
+    if (requested && (!shas.includes(requested) || !ownerDispatch(requested,process.env)))
+      throw new Error('Approval requests require a current candidate and a first-attempt owner dispatch');
     const targets = [];
     for (const sha of shas) {
       if (requested && requested!==sha) continue;
@@ -205,36 +205,43 @@ function verifyEvidence(dir,sha,core) {
     return true;
   } catch { return false; }
 }
+function publicationAllowed(valid, approval, receipt, now=Date.now()) {
+  return Boolean(valid && approval && approval.expires*1000>now &&
+    typeof receipt==='string' && /^[a-f0-9]{64}$/.test(receipt));
+}
+
 async function publish(sha) {
   validateSha(sha); const core=version();
-  const valid=process.env.DOWNLOAD_OUTCOME==='success' && verifyEvidence(path.join(process.cwd(),'ci-result'),sha,core);
-  const envelope=path.join(process.cwd(),'ci-result',provenance.envelopeName);
-  const fingerprint=fs.existsSync(envelope)?' DSSE SHA-256: '+provenance.hash(envelope):'';
-  const ownerApproved=approved(sha,process.env);
-  let pass=valid && ownerApproved;
-  let receipt='';
+  const dir=path.join(process.cwd(),'ci-result');
+  const valid=process.env.DOWNLOAD_OUTCOME==='success' && verifyEvidence(dir,sha,core);
+  const manifest=valid ? provenance.hash(path.join(dir,'site-manifest.json')) : null;
+  const dsse=valid ? provenance.hash(path.join(dir,provenance.envelopeName)) : null;
+  const approval=valid ? approved(sha,core,manifest,process.env) : null;
+  let receipt=null;
   try {
-    const digest=await require('./vault.cjs').archive({repository:REPO,commit:sha,core,run:process.env.GITHUB_RUN_ID,
-      attempt:process.env.GITHUB_RUN_ATTEMPT,valid,ownerApproved,dsse:fs.existsSync(envelope)?provenance.hash(envelope):null});
-    if(digest) receipt=' KMS receipt SHA-256: '+digest;
+    receipt=await require('./vault.cjs').archive({repository:REPO,commit:sha,core,run:process.env.GITHUB_RUN_ID,
+      attempt:process.env.GITHUB_RUN_ATTEMPT,valid,environment:'production',policy:'C4',manifest,dsse,approval});
   } catch {
-    pass=false;
     console.error('::error::External audit receipt not verified. Approval refused.');
   }
   const token=await appToken(true);
   try {
-    const safeReason=valid && !ownerApproved?'C4 requires explicit owner approval for this exact commit.':pass?'Central C4 and independently verified commit-bound certificate passed.':'Central C4 rejected the release or required evidence is absent. Consult the private Castle Gate workflow.';
+    const pass=publicationAllowed(valid,approval,receipt);
+    const safeReason=pass ? 'Central C4 and independently verified commit-bound certificate passed.' :
+      'Central C4 requires valid evidence, a current separately signed approval and a verified immutable receipt. Consult the private Castle Gate workflow.';
+    const summary=safeReason+(dsse?' DSSE SHA-256: '+dsse:'')+
+      (pass?' Approval expires: '+approval.expires+'. KMS receipt SHA-256: '+receipt:'');
     const check=await api('/repos/'+REPO+'/check-runs',token,'POST',{
       name:NAME,head_sha:sha,status:'completed',conclusion:pass?'success':'failure',
       external_id:core+':'+sha,details_url:'https://github.com/pantojadiegooo/castle-gate/actions/runs/'+process.env.GITHUB_RUN_ID,
-      output:{title:pass?'C4: PASSED':'C4: BLOCKED',summary:safeReason+fingerprint+receipt}
+      output:{title:pass?'C4: PASSED':'C4: BLOCKED',summary}
     });
     if(!check.id || check.name!==NAME || String(check.app?.id)!==process.env.CASTLE_GATE_APP_ID || check.external_id!==core+":"+sha || check.head_sha!==sha || check.conclusion!==(pass?'success':'failure')) throw new Error('Check publication did not verify');
     console.log('Published trusted check',check.id,check.conclusion);
     return pass?0:1;
   } finally { await api('/installation/token',token,'DELETE'); }
 }
-module.exports={auditConfig,verifyEvidence,auditVerdict,certificateVerdict,candidateShas,reportVerdict,isSha};
+module.exports={auditConfig,verifyEvidence,auditVerdict,certificateVerdict,candidateShas,reportVerdict,publicationAllowed,isSha};
 if(require.main===module) {
   (async()=>{
     const [cmd,sha]=process.argv.slice(2);

@@ -3,7 +3,11 @@ on:
   workflow_dispatch:
     inputs:
       approved_sha:
-        description: 'Opcional. Autorizar solo este SHA completo si supera C4. En blanco solo reevalúa y bloquea.'
+        description: 'SHA completo que solicita el propietario. Sin prueba firmada solo reevalúa.'
+        required: false
+        type: string
+      approval_proof:
+        description: 'Prueba firmada fuera de CI. Formato expires.nonce.manifest.signature'
         required: false
         type: string
   schedule:
@@ -98,6 +102,8 @@ jobs:
           DOWNLOAD_OUTCOME: ${{ steps.evidence.outcome }}
           TARGET_SHA: ${{ matrix.sha }}
           APPROVED_SHA: ${{ inputs.approved_sha }}
+          APPROVAL_PROOF: ${{ inputs.approval_proof }}
+          APPROVER_PUBLIC_KEY: ${{ vars.CASTLE_APPROVER_PUBLIC_KEY }}
           CASTLE_GATE_APP_ID: ${{ vars.CASTLE_GATE_APP_ID }}
           CASTLE_GATE_APP_PRIVATE_KEY: ${{ secrets.CASTLE_GATE_APP_PRIVATE_KEY }}
         run: node ci/release-bridge.cjs publish "$TARGET_SHA"
