@@ -7,6 +7,8 @@
  *                     [--sbom <lockfile|cyclonedx>] [--offline-intel <dir>] [--kev <file>] [--epss <file>]
  *                     [--ct crtsh | --ct-fixture <file>] [--blocklist-fixture <file>]
  *                     [--notify-webhook <https url>] [--notify-min-severity <sev>] [--alerts-out <file>]
+ *                     [--rdap | --rdap-fixture <file>] [--rdap-domain <domain>] [--dkim-selector <s>]... [--rdap-accept]
+ *                     (domain registration + e-mail security watch; see docs/MONITOR.md)
  *   monitor vulns     --sbom <file> --intel <osv-dir|osv-api> --state-dir <dir> --key <operator-private.pem>
  *                     [--site-url <https> | --stream <name>] [--kev <file>] [--epss <file>] [--notify-webhook <url>]
  *   monitor verify    --state-dir <dir> --pubkey <operator-public.pem> [--stream <name>] [--expect-head <sha256>]
@@ -32,7 +34,7 @@ const { BaselineError } = require('../monitor/baseline');
 
 const SUBS = {
   baseline: ['siteUrl', 'key', 'out', 'config', 'subdomain', 'ca', 'httpPort', 'dnsServer', 'skip', 'maxRequests', 'json', 'ctFixture', 'ct'],
-  run: ['siteUrl', 'baseline', 'baselinePubkey', 'stateDir', 'key', 'sbom', 'offlineIntel', 'kev', 'epss', 'ct', 'ctFixture', 'blocklistFixture', 'notifyWebhook', 'notifyMinSeverity', 'alertsOut', 'ca', 'httpPort', 'dnsServer', 'skip', 'maxRequests', 'json', 'osvApiUrl'],
+  run: ['siteUrl', 'baseline', 'baselinePubkey', 'stateDir', 'key', 'sbom', 'offlineIntel', 'kev', 'epss', 'ct', 'ctFixture', 'blocklistFixture', 'notifyWebhook', 'notifyMinSeverity', 'alertsOut', 'ca', 'httpPort', 'dnsServer', 'skip', 'maxRequests', 'json', 'osvApiUrl', 'rdap', 'rdapFixture', 'rdapDomain', 'dkimSelector', 'rdapAccept'],
   vulns: ['sbom', 'intel', 'kev', 'epss', 'stateDir', 'key', 'siteUrl', 'stream', 'notifyWebhook', 'notifyMinSeverity', 'alertsOut', 'json', 'osvApiUrl'],
   verify: ['stateDir', 'pubkey', 'stream', 'expectHead', 'json'],
   remediate: ['repo', 'advisory', 'intel', 'level', 'out', 'allowNpm', 'kev', 'epss', 'json', 'osvApiUrl'],
@@ -55,7 +57,8 @@ const FLAGS = {
   '--ct': ['ct', 'string'], '--ct-fixture': ['ctFixture', 'string'], '--blocklist-fixture': ['blocklistFixture', 'string'],
   '--notify-webhook': ['notifyWebhook', 'string'], '--notify-min-severity': ['notifyMinSeverity', 'string'], '--alerts-out': ['alertsOut', 'string'],
   '--stream': ['stream', 'string'], '--expect-head': ['expectHead', 'string'], '--repo': ['repo', 'string'], '--advisory': ['advisory', 'string'],
-  '--level': ['level', 'string'], '--allow-npm': ['allowNpm', 'bool'], '--osv-api-url': ['osvApiUrl', 'string']
+  '--level': ['level', 'string'], '--allow-npm': ['allowNpm', 'bool'], '--osv-api-url': ['osvApiUrl', 'string'],
+  '--rdap': ['rdap', 'bool'], '--rdap-fixture': ['rdapFixture', 'string'], '--rdap-domain': ['rdapDomain', 'string'], '--dkim-selector': ['dkimSelector', 'list'], '--rdap-accept': ['rdapAccept', 'bool']
 };
 const SKIPPABLE = new Set(['http', 'dns', 'ct', 'blocklist']);
 const flagOf = (key) => Object.keys(FLAGS).find(f => FLAGS[f][0] === key);
@@ -99,6 +102,8 @@ function parse(argv) {
     if (!u || u.protocol !== 'https:' || u.username || u.password || !u.hostname) out.errors.push(`--site-url must be an absolute https:// URL without credentials (got "${out.v.siteUrl}").`);
   }
   if (out.sub === 'vulns' && out.v.siteUrl && out.v.stream) out.errors.push('--site-url and --stream are mutually exclusive.');
+  if (out.v.rdap && out.v.rdapFixture) out.errors.push('--rdap and --rdap-fixture are mutually exclusive.');
+  if ((out.v.rdapDomain || out.v.dkimSelector || out.v.rdapAccept) && !out.v.rdap && !out.v.rdapFixture) out.errors.push('--rdap-domain/--dkim-selector/--rdap-accept require --rdap or --rdap-fixture.');
   if (out.v.osvApiUrl && !/^(https:\/\/|http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\/?)/.test(out.v.osvApiUrl)) out.errors.push('--osv-api-url must be https:// (http only for loopback).');
   return out;
 }
@@ -211,6 +216,10 @@ async function runMonitorCli(argv) {
       } else if (v.offlineIntel || v.kev || v.epss) return err('--offline-intel/--kev/--epss require --sbom.');
       let basePub;
       if (v.baselinePubkey) basePub = publicKey(v.baselinePubkey);
+      if (v.rdap || v.rdapFixture) {
+        const dw = monitor.domainWatch;
+        common.domainWatch = { provider: v.rdapFixture ? dw.fixtureProvider(v.rdapFixture) : dw.rdapHttpProvider(), domain: v.rdapDomain || dw.registrableDomain(new URL(v.siteUrl).hostname), dkimSelectors: v.dkimSelector || [], accept: !!v.rdapAccept };
+      }
       const res = await monitor.runSiteMonitor({ ...common, ...intelOpts, siteUrl: v.siteUrl, baselinePath: v.baseline, baselinePublicKeyPem: basePub, stateDir: v.stateDir, privateKeyPem: key.privateKeyPem });
       const alertsFile = v.alertsOut || path.join(monitor.history.streamDir(v.stateDir, res.stream), 'alerts-latest.json');
       monitor.writeAlertsFile(alertsFile, { schema: 'castle-gate/monitor-alerts/v1', stream: res.stream, entry_seq: res.entry.seq, entry_sha256: res.entry.entry_sha256, generated_at: res.entry.recorded_at, alerts: res.alerts, resolved: res.resolved });

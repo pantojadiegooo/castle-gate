@@ -16,9 +16,11 @@ castle-gate report — client reports
 
   report monthly --site <https origin> --month YYYY-MM --history <monitor state dir | history.json>
                  --certificates <dir> --gate-key <gate-public.pem> --key <report-signing-private.pem>
-                 --out <report.html> [--project <name>] [--seal <statement.json> --authority-key <pem>] [--json]
+                 --out <report.html> [--project <name>] [--seal <statement.json> --authority-key <pem>]
+                 [--monitor-state <signed monitor state dir> --monitor-key <monitor-public.pem>] [--json]
       Writes a self-contained HTML report (Spanish, print-friendly) and its signed JSON twin
       (<out without .html>.json). The HTML footer prints the twin's SHA-256. Nothing is sent.
+      --monitor-state adds response_time (detection -> alert p50/p95) from the verified signed history.
 
   report verify  --report <report.json> --key <report-signing-public.pem> [--json]
       Verifies the signed JSON twin.
@@ -35,6 +37,8 @@ const MONTHLY_SPECS = {
   '--project': { key: 'project', kind: 'string' },
   '--seal': { key: 'seal', kind: 'string' },
   '--authority-key': { key: 'authorityKey', kind: 'string' },
+  '--monitor-state': { key: 'monitorState', kind: 'string' },
+  '--monitor-key': { key: 'monitorKey', kind: 'string' },
   '--json': { key: 'json', kind: 'bool' }
 };
 
@@ -57,6 +61,7 @@ function readJson(file, label) {
 function cmdMonthly(a, now) {
   if (Boolean(a.seal) !== Boolean(a.authorityKey)) return cliError('--seal and --authority-key must be given together.');
   if (!/\.html?$/i.test(a.out)) return cliError('--out must end in .html.');
+  if (Boolean(a.monitorState) !== Boolean(a.monitorKey)) return cliError('--monitor-state and --monitor-key must be given together.');
   const res = report.writeMonthlyReport({
     site: a.site,
     month: a.month,
@@ -68,6 +73,8 @@ function cmdMonthly(a, now) {
     project: a.project,
     sealEnvelope: a.seal ? readJson(a.seal, 'Seal statement') : null,
     authorityPublicKeyPem: a.authorityKey ? loadPublicKeyPem(a.authorityKey) : null,
+    monitorStateDir: a.monitorState || null,
+    monitorPublicKeyPem: a.monitorKey ? loadPublicKeyPem(a.monitorKey) : null,
     now
   });
   if (a.json) {

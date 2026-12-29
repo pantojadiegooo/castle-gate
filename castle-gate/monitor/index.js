@@ -43,11 +43,18 @@ async function runSiteMonitor(opts) {
     vulns = v.observation;
     raw = raw.concat(v.alerts);
   }
+  let domain = null;
+  if (opts.domainWatch) { // opt-in: monitor run --rdap | --rdap-fixture (castle-gate/monitor/domain-watch.js)
+    const dw = await require('./domain-watch').runDomainWatch({ resolver: opts.resolver, dnsServers: opts.dnsServers, now: opts.now, ...opts.domainWatch, previousEntries: previous });
+    domain = dw.observation;
+    raw = raw.concat(dw.alerts);
+  }
   const nowIso = observation.observed_at;
   const prevSameKind = previous.filter(e => e.kind === 'site-observation');
   const alerts = annotate(raw, prevSameKind, observation.site_host, nowIso);
   const resolved = resolvedSince(alerts, prevSameKind);
   const obs = { schema: RUN_SCHEMA, baseline: { created_at: baseline.created_at, observation_sha256: baseline.observation_sha256 }, site: observation, vulns, resolved_alerts: resolved };
+  if (domain) obs.domain = domain;
   const entry = history.appendEntry(opts.stateDir, stream, { kind: 'site-observation', observation: obs, alerts }, opts.privateKeyPem, { now: opts.now, toolVersion: observation.tool_version });
   const notification = opts.notifier ? await opts.notifier.notify(observation.site_host, alerts) : { delivered: false, reason: 'no notifier configured (opt-in --notify-webhook)' };
   return { entry, alerts, resolved, observation: obs, notification, stream };
@@ -87,5 +94,6 @@ function writeAlertsFile(file, payload) {
 module.exports = {
   RUN_SCHEMA, createBaseline, runSiteMonitor, runVulnsOnly, exitCodeFor, writeAlertsFile,
   history, observeSite, evaluate, loadBaseline, buildBaseline, runVulnWatch,
-  remediate: require('./remediate'), providers: require('./providers'), alerts: require('./alerts'), intel: require('./intel')
+  remediate: require('./remediate'), providers: require('./providers'), alerts: require('./alerts'), intel: require('./intel'),
+  domainWatch: require('./domain-watch'), slo: require('./slo')
 };
