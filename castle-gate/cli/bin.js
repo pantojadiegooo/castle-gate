@@ -168,6 +168,16 @@ Live-site evidence (scan; opt-in, never enabled by default or by repository conf
   --live-path <path>         Same-origin page to observe besides the home page (repeatable, max 5); replaces sitemap discovery.
   --live-ca <pem>            Extra CA certificate(s) ADDED to the default trust (private CA / testing only).
 
+License compliance & repository hygiene:
+  --license-policy <path>    scan: operator license policy JSON (castle-gate/license-policy/v1: allow, deny,
+                             unknown, unlisted, dev_dependencies, time-boxed exceptions). Refused when it lives
+                             inside the scanned repository. Default: deny AGPL/SSPL/BUSL/Elastic/PolyForm/unknown
+                             licenses of production dependencies (=> MNT-02.1 FAIL).
+  castle-gate self-check [--dir <path>] [--json] [--out <file>]
+                             Offline Scorecard-style hygiene of a repository (Dangerous-Workflow, Token-Permissions,
+                             Binary-Artifacts, Dependency-Update-Tool, Pinned-Dependencies, Security-Policy, License).
+                             Exit 0 pass, 1 dangerous workflow / token / binary failure, 2 weak check (< 5/10).
+
 Manual Review Attestations (attest):
   castle-gate attest --control <id> --result PASS|FAIL|N/A --method "<how it was reviewed>"
                      --project <name> --key <reviewer-private.pem> --expires-days <1..90> --output <file>
@@ -186,7 +196,7 @@ function printUsage(stream = process.stdout) {
 
 const COMMANDS = new Set([
   'help', 'version', 'keygen', 'key-backup', 'backup-key', 'key-restore', 'restore-key',
-  'verify-cert', 'verify', 'reevaluate', 'verify-runtime', 'runtime-verify', 'scan', 'evaluate', 'attest'
+  'verify-cert', 'verify', 'reevaluate', 'verify-runtime', 'runtime-verify', 'scan', 'evaluate', 'attest', 'self-check'
 ]);
 
 /** flag -> { key, kind } ; kind: bool | string | list (repeatable string) | float | int | level */
@@ -233,6 +243,7 @@ const FLAG_SPECS = (() => {
   def(['--live-path'], 'livePaths', 'list');
   def(['--live-ca'], 'liveCaPath', 'string');
   def(['--sbom'], 'sbomPath', 'string');
+  def(['--license-policy'], 'licensePolicyPath', 'string');
   def(['--html', '--report'], 'reportHtmlPath', 'string');
   def(['--sign'], 'sign', 'bool');
   def(['--offline'], 'offline', 'bool');
@@ -1203,11 +1214,16 @@ async function cmdScan(args, hooks) {
 
   const policyOverride = buildPolicyOverrideFromFlags(args, config);
 
+  if (args.licensePolicyPath) {
+    try { require('../analyzers/license-compliance-probe').loadLicensePolicy(args.licensePolicyPath, targetDir); } catch (e) { return cliError(e.message); }
+  }
+
   // Execute Castle Native Probes
   const scanResult = gate.runNativeScan(targetDir, {
     ignoredDirs: config.ignored_directories,
     maxFileSizeBytes: config.max_file_size_bytes,
-    requiredRoutes: config.required_routes
+    requiredRoutes: config.required_routes,
+    licensePolicyPath: args.licensePolicyPath || undefined
   });
   if (!scanResult || typeof scanResult !== 'object') throw new Error('Native scan returned no result.');
   if (!scanResult.gate_evidence || typeof scanResult.gate_evidence !== 'object') scanResult.gate_evidence = {};
@@ -1725,6 +1741,8 @@ async function runCli(rawArgs, hooks = {}) {
       return cmdEvaluate(args);
     case 'attest':
       return cmdAttest(args);
+    case 'self-check':
+      return require('./self-check-command').cmdSelfCheck(args);
     default:
       printUsage(process.stderr);
       return cliError(`Unknown command: "${args.command}".`);
