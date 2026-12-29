@@ -140,8 +140,8 @@ describe('Castle Gate — Adversarial Engine (fail closed)', () => {
 
     it('minimum measured weight: mostly N/A evidence cannot be certified', () => {
       const raw = {};
-      // Required controls reported N/A by probes are tolerated individually, but the measured
-      // (PASS/FAIL) share of CQS weight must still reach the level floor.
+      // N/A without provenance (no reason, no registered sensor) is not excluded: it counts as
+      // unmeasured, so the applicable-weight coverage floor is missed.
       for (const id of helpers.allControlIds()) raw[id] = { status: 'N/A', not_applicable: true };
       for (const id of RATIFIED.policies.C1.required_controls.slice(0, 3)) raw[id] = { status: 'PASS' };
       const cqsResult = gate.cqs.evaluateCqs({ evidence: { controls: raw }, gate_evidence: {} });
@@ -358,6 +358,7 @@ describe('Castle Gate — Adversarial Engine (fail closed)', () => {
       const loose = {
         minimum_cqs_score: 10, required_controls: [], allow_unexecuted_controls: true, allow_conditional_approval: true,
         minimum_executed_weight_ratio: 0, require_scan_integrity: false, governance_status: 'RATIFIED_POLICY',
+        minimum_applicable_coverage_ratio: 0, max_na_exclusion_ratio: 1, require_security_data_execution: false,
         supply_chain_rules: { block_cisa_kev_active: false, block_critical_vulnerabilities: false, require_conclusive_dependency_audit: false }
       };
       for (const level of ['C4', 'C5', 'C6']) {
@@ -367,7 +368,11 @@ describe('Castle Gate — Adversarial Engine (fail closed)', () => {
         assert.strictEqual(policy.rules.allow_unexecuted_controls, false);
         assert.strictEqual(policy.rules.allow_conditional_approval, false);
         assert.strictEqual(policy.rules.require_scan_integrity, true);
-        assert.ok(policy.rules.minimum_executed_weight_ratio >= 0.6);
+        // The nominal-weight floor (60% at C4) was replaced by the applicable-weight floor
+        // (90% / 95% / 100% at C4 / C5 / C6), the N/A cap and the security/data 100% rule.
+        assert.ok(policy.rules.minimum_applicable_coverage_ratio >= 0.9);
+        assert.ok(policy.rules.max_na_exclusion_ratio <= 0.25);
+        assert.strictEqual(policy.rules.require_security_data_execution, true);
         assert.strictEqual(policy.rules.supply_chain_rules.block_cisa_kev_active, true);
         assert.strictEqual(policy.rules.supply_chain_rules.block_critical_vulnerabilities, true);
         assert.strictEqual(policy.rules.supply_chain_rules.require_conclusive_dependency_audit, true);

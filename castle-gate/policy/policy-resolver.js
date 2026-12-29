@@ -50,39 +50,46 @@ function loadRatifiedPolicies() {
  * the engine needs before it can call anything PASSED. Policies and overrides can only make
  * them stricter (see tightenPolicy), never looser.
  *
- * minimum_executed_weight_ratio: share (0..1) of the nominal CQS weight that must have been
- * actually measured (PASS/FAIL). An empty repository measures ~10%.
+ * minimum_applicable_coverage_ratio: share (0..1) of the APPLICABLE CQS weight that must have
+ *   been measured (PASS/FAIL). Applicable = nominal − controls whose N/A is evidence-backed
+ *   (registered sensor or honored signed attestation); an N/A without provenance is unmeasured.
+ * max_na_exclusion_ratio: at most this share (0..1) of the nominal weight may be excluded as
+ *   evidence-backed N/A; above it the extra N/A counts as unmeasured and the gate is EVIDENCE_PENDING.
+ * require_security_data_execution: every SEC control plus MNT-02.1 / MNT-02.2 must be executed
+ *   (PASS/FAIL or evidence-backed N/A): security and data at 100%.
+ * (minimum_executed_weight_ratio, the former nominal-weight floor, is no longer set here; a
+ *  policy or override that sets it is still enforced, tighten-only.)
+ * See castle-gate/policy/coverage-policy.js.
  */
+const DEPENDENCY_FLOOR = Object.freeze({
+  block_cisa_kev_active: true,
+  block_critical_vulnerabilities: true,
+  require_conclusive_dependency_audit: true
+});
 const LEVEL_SAFETY_FLOORS = Object.freeze({
-  C1: { minimum_executed_weight_ratio: 0.20, require_scan_integrity: true },
-  C2: { minimum_executed_weight_ratio: 0.30, require_scan_integrity: true },
-  C3: { minimum_executed_weight_ratio: 0.45, require_scan_integrity: true },
+  C1: { minimum_applicable_coverage_ratio: 0.30, max_na_exclusion_ratio: 0.40, require_scan_integrity: true, require_security_data_execution: false },
+  C2: { minimum_applicable_coverage_ratio: 0.50, max_na_exclusion_ratio: 0.35, require_scan_integrity: true, require_security_data_execution: false },
+  C3: { minimum_applicable_coverage_ratio: 0.70, max_na_exclusion_ratio: 0.30, require_scan_integrity: true, require_security_data_execution: true },
   C4: {
-    minimum_executed_weight_ratio: 0.60,
+    minimum_applicable_coverage_ratio: 0.90,
+    max_na_exclusion_ratio: 0.25,
     require_scan_integrity: true,
-    supply_chain_rules: {
-      block_cisa_kev_active: true,
-      block_critical_vulnerabilities: true,
-      require_conclusive_dependency_audit: true
-    }
+    require_security_data_execution: true,
+    supply_chain_rules: { ...DEPENDENCY_FLOOR }
   },
   C5: {
-    minimum_executed_weight_ratio: 0.75,
+    minimum_applicable_coverage_ratio: 0.95,
+    max_na_exclusion_ratio: 0.20,
     require_scan_integrity: true,
-    supply_chain_rules: {
-      block_cisa_kev_active: true,
-      block_critical_vulnerabilities: true,
-      require_conclusive_dependency_audit: true
-    }
+    require_security_data_execution: true,
+    supply_chain_rules: { ...DEPENDENCY_FLOOR }
   },
   C6: {
-    minimum_executed_weight_ratio: 0.85,
+    minimum_applicable_coverage_ratio: 1.00,
+    max_na_exclusion_ratio: 0.15,
     require_scan_integrity: true,
-    supply_chain_rules: {
-      block_cisa_kev_active: true,
-      block_critical_vulnerabilities: true,
-      require_conclusive_dependency_audit: true
-    }
+    require_security_data_execution: true,
+    supply_chain_rules: { ...DEPENDENCY_FLOOR }
   }
 });
 
@@ -224,6 +231,9 @@ function resolveGatePolicy(level, customPolicyOverride = null) {
     remediation_window_hours: resolvedPolicy.remediation_window_hours,
     post_verification_required: resolvedPolicy.post_verification_required,
     minimum_executed_weight_ratio: resolvedPolicy.minimum_executed_weight_ratio,
+    minimum_applicable_coverage_ratio: resolvedPolicy.minimum_applicable_coverage_ratio,
+    max_na_exclusion_ratio: resolvedPolicy.max_na_exclusion_ratio,
+    require_security_data_execution: resolvedPolicy.require_security_data_execution,
     require_scan_integrity: resolvedPolicy.require_scan_integrity,
     quality_rules: resolvedPolicy.quality_rules || null,
     supply_chain_rules: resolvedPolicy.supply_chain_rules || null,

@@ -18,6 +18,7 @@ const { resolveGatePolicy, buildEffectivePolicy, tightenPolicy, loadPolicyAssets
 const { createPolicyArtifact, verifyPolicyArtifact } = require('./policy/policy-artifact');
 const { createWaiver, validateWaiver, applyWaivers } = require('./policy/waiver-manager');
 const { evaluateGateDecision, GATE_VERSION } = require('./engine/gate-decision-engine');
+const coveragePolicy = require('./policy/coverage-policy');
 const { generateReleaseCertificate, verifyReleaseCertificate, exportReleaseCertificateToFile, CERTIFICATE_SCHEMA_VERSION } = require('./engine/release-authorizer');
 
 // Crypto & Evidence Layer
@@ -393,6 +394,9 @@ module.exports = {
   
   // Gate Components
   evaluateGateDecision,
+  assessEvidenceCoverage: coveragePolicy.assessEvidenceCoverage,
+  formatCoveragePlan: coveragePolicy.formatCoveragePlan,
+  coveragePolicy,
   resolveGatePolicy,
   buildEffectivePolicy,
   tightenPolicy,

@@ -91,7 +91,20 @@ castle-gate scan \
 * **Signing never uses a throwaway key.** `--sign` and `--attest` require `--key <private.pem>`. A missing key file, a public key passed as `--key`, or a `--pubkey` that does not match it exits 3.
 * **`--commit` must be what was scanned.** When `--dir` is inside a git repository, `--commit` must be the full 40/64-hex SHA of `HEAD`. A mismatch, an abbreviated SHA or an unreadable `HEAD` (e.g. git's *dubious ownership* check in containers) exits 3. Outside git, the commit is recorded as unverified in `scan_integrity.commit_verification`, and the scan cannot pass at C4 and above.
 * **Supply-chain errors are evidence.** `supply_chain_evidence.dependency_audit` is `{status, tool, reason}` with `status` `PASS | FAIL | N/A | INCONCLUSIVE | UNEXECUTED`. `N/A` only means there is no dependency manifest. A `package.json` without `package-lock.json`/`npm-shrinkwrap.json`, an unsupported or malformed lockfile, offline mode with locked dependencies, an OSV error or an `INCONCLUSIVE` adapter result are all `INCONCLUSIVE`, which cannot pass at C4 and above. An unavailable CISA KEV catalog sets `supply_chain_evidence.cisa_kev.catalog_available=false`. A build-provenance failure is recorded in `scan_integrity.provenance_error` and marks the scan incomplete, which is never a pass.
-* **Diagnostics go to stderr:** configuration warnings (`[CONFIG WARNING]`, e.g. keys dropped from a repository config), the resolved level and an `[EVIDENCE]` summary of measured weight, unexecuted controls, scan integrity and dependency audit.
+* **Diagnostics go to stderr:** configuration warnings (`[CONFIG WARNING]`, e.g. keys dropped from a repository config), the resolved level, an `[EVIDENCE]` summary of coverage, N/A provenance, security/data execution, unexecuted controls, scan integrity and dependency audit, and the `[COVERAGE PLAN]` (see below).
+
+### Evidence coverage (applicable weight)
+
+Coverage is measured over the **applicable** CQS weight: `measured (PASS/FAIL) / (nominal − evidence-backed N/A)`.
+
+* **Evidence-backed N/A** carries a non-empty `na_reason`/`details` and comes from a registered producer: a native probe (stamped `evidence_producer`), an operator sensor (`--live`, `--lighthouse`, `--crux`, `--sarif`, dependency audit, lockfile integrity) or an honored signed attestation. Any other N/A (default, config, unknown source, no reason) counts as **unmeasured**, and a required control with such an N/A is pending.
+* **N/A cap:** at most C1 40 %, C2 35 %, C3 30 %, C4 25 %, C5 20 %, C6 15 % of the nominal weight may be excluded as N/A. Above the cap the extra N/A counts as unmeasured and the decision is `EVIDENCE_PENDING` (`NA_EXCLUSION_CAP_EXCEEDED`).
+* **Floors (applicable weight):** C1 30 %, C2 50 %, C3 70 %, C4 90 %, C5 95 %, C6 100 % (`INSUFFICIENT_EVIDENCE_COVERAGE`).
+* **Security and data at 100 % (C3+):** every SEC control plus MNT-02.1 / MNT-02.2 must be PASS/FAIL or evidence-backed N/A; otherwise `EVIDENCE_PENDING` (`SECURITY_DATA_CONTROLS_UNEXECUTED`) lists exactly which ones are missing.
+* Overrides are tighten-only: they can raise a floor, lower the cap or turn on the security/data rule, never the opposite.
+* **Coverage plan:** for every unmeasured control the gate names the sensor that produces it (e.g. SEC-01.1 ⇒ `--live`, PER-01.1 ⇒ `--lighthouse`, MNT-02.2 ⇒ dependency audit, ACC-02.2 ⇒ `castle-gate attest`). It is printed as `[COVERAGE PLAN]` on stderr and stored in `gate_decision.evidence_completeness.coverage_plan` and in the signed evidence (`assessment.evidence_coverage`), together with nominal / applicable / measured weight, both percentages and the N/A provenance list.
+
+On a static Astro + Vercel site about 13.9 points are legitimately N/A (no server routes, logins, sessions, cookies, health endpoints or HTTP 500 page). The native scan alone measures about 66 % of the applicable weight; with `--live`, `--lighthouse`, `--crux`, the dependency audit and signed attestations it reaches 100 %.
 
 ### Ingesting external reports (Lighthouse, CrUX, SARIF)
 ```bash

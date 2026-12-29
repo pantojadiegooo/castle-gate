@@ -453,12 +453,26 @@ function printConfigWarnings(config) {
 function printEvidenceCompleteness(decision, extra = {}) {
   const ec = decision && decision.evidence_completeness;
   if (!ec) return;
-  const ratio = typeof ec.executed_applicable_weight_ratio === 'number' ? (ec.executed_applicable_weight_ratio * 100).toFixed(1) + '%' : 'n/a';
-  const min = typeof ec.minimum_executed_weight_ratio === 'number' ? (ec.minimum_executed_weight_ratio * 100).toFixed(0) + '%' : 'n/a';
+  const pct = (v, d = 1) => (typeof v === 'number' ? (v * 100).toFixed(d) + '%' : 'n/a');
+  const w = (v) => (typeof v === 'number' ? v.toFixed(2) : 'n/a');
   const unexecuted = Array.isArray(ec.unexecuted_controls) ? ec.unexecuted_controls.length : 0;
   const si = ec.scan_integrity;
   const integrity = !si ? 'MISSING' : (si.complete === true ? 'complete' : `INCOMPLETE (${(si.incomplete_reasons || []).join(', ') || 'unspecified'})`);
-  console.error(`[EVIDENCE] measured weight ${ratio} (level minimum ${min}); unexecuted controls: ${unexecuted}; scan integrity: ${integrity}`);
+  console.error(`[EVIDENCE] applicable coverage ${pct(ec.applicable_coverage_ratio)} (level minimum ${pct(ec.minimum_applicable_coverage_ratio, 0)}): measured ${w(ec.measured_weight)} / applicable ${w(ec.applicable_weight)}; ` +
+    `nominal ${w(ec.nominal_weight)} (${pct(ec.nominal_coverage_ratio)} of nominal); N/A excluded ${w(ec.na_excluded_weight)} (cap ${pct(ec.max_na_exclusion_ratio, 0)})${ec.na_cap_exceeded ? ' CAP EXCEEDED' : ''}; ` +
+    `unexecuted controls: ${unexecuted}; scan integrity: ${integrity}`);
+  for (const p of (Array.isArray(ec.na_provenance) ? ec.na_provenance : [])) console.error(`[EVIDENCE] N/A ${p.control_id} excluded (${p.producer}): ${p.na_reason}`);
+  for (const r of (Array.isArray(ec.na_rejected) ? ec.na_rejected : [])) console.error(`[EVIDENCE] N/A ${r.control_id} counted as unmeasured (${r.reason})`);
+  if (ec.security_data && ec.security_data.required) {
+    const miss = ec.security_data.missing || [];
+    console.error(`[EVIDENCE] security/data controls executed: ${(ec.security_data.controls || []).length - miss.length}/${(ec.security_data.controls || []).length}${miss.length ? `; missing: ${miss.join(', ')}` : ''}`);
+  }
+  const planLines = gate.formatCoveragePlan(ec);
+  if (planLines.length) {
+    const need = ec.coverage_plan && ec.coverage_plan.weight_needed_for_floor > 0 ? ` (${w(ec.coverage_plan.weight_needed_for_floor)} more measured weight needed for the floor)` : '';
+    console.error(`[COVERAGE PLAN] ${ec.unmeasured_controls.length} unmeasured control(s)${need}; each line: how to produce it -> controls:`);
+    for (const line of planLines) console.error(`[COVERAGE PLAN]   ${line}`);
+  }
   if (decision.dependency_summary) {
     const ds = decision.dependency_summary;
     console.error(`[EVIDENCE] dependency audit: ${ds.audit_status}; vulnerabilities: ${ds.vulnerabilities}; critical: ${ds.critical}`);

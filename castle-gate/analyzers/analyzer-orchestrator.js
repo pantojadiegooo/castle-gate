@@ -115,7 +115,10 @@ class AnalyzerOrchestrator {
         for (const [ctrlId, ctrlData] of Object.entries(res.controls)) {
           const current = aggregatedControls[ctrlId];
           if (!current || controlRank(ctrlData) > controlRank(current)) {
-            aggregatedControls[ctrlId] = ctrlData;
+            // Provenance stamp: the coverage policy only excludes an N/A from a registered producer.
+            aggregatedControls[ctrlId] = (ctrlData && typeof ctrlData === 'object' && !Array.isArray(ctrlData))
+              ? { ...ctrlData, evidence_producer: res.probe_name || probe.name }
+              : ctrlData;
           }
         }
       }

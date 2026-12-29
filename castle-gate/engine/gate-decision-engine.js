@@ -24,6 +24,7 @@ const {
 } = require('./gate-states');
 
 const { resolveGatePolicy } = require('../policy/policy-resolver');
+const { assessEvidenceCoverage, publicCompleteness } = require('../policy/coverage-policy');
 
 const GATE_VERSION = '1.5.0';
 
@@ -163,20 +164,73 @@ function evaluateGateDecision(params) {
     }
   }
 
-  // Step 2.2: Minimum measured weight (an almost empty evaluation can never be certified)
+  // Step 2.2: Evidence coverage over the APPLICABLE weight (see policy/coverage-policy.js).
+  // Applicable = nominal − evidence-backed N/A (registered sensor or signed attestation, within
+  // the level cap). An N/A without provenance, or above the cap, counts as unmeasured.
+  const coverage = assessEvidenceCoverage(cqs_evaluation_result, rules);
+  const minCoverage = coverage.minimum_applicable_coverage_ratio;
+  const pct = (v) => `${(v * 100).toFixed(1)}%`;
+
+  if (coverage.na_cap_exceeded) {
+    const over = coverage.na_rejected.filter(r => r.reason === 'NA_OVER_CAP').map(r => r.control_id);
+    escalate(GATE_STATE_EVIDENCE_PENDING);
+    blockers.push({
+      type: 'NA_EXCLUSION_CAP_EXCEEDED',
+      details: `Evidence-backed N/A would exclude more than ${pct(coverage.max_na_exclusion_ratio)} of the nominal CQS weight at level ${gate_level}; ` +
+        `${over.length} N/A control(s) above the cap count as unmeasured: ${over.join(', ')}.`,
+      metric: 'na_exclusion_ratio',
+      actual: coverage.na_exclusion_ratio,
+      expected: coverage.max_na_exclusion_ratio,
+      controls: over,
+      severity: 'HIGH'
+    });
+    requiredActions.push('Too much of the target was declared not applicable: measure the controls above the N/A cap or confirm the scope with signed attestations reviewed by the operator.');
+    decisionRationale.push('N/A exclusion exceeds the level cap.');
+  }
+
+  if (minCoverage !== null && coverage.applicable_coverage_ratio + 1e-9 < minCoverage) {
+    escalate(GATE_STATE_EVIDENCE_PENDING);
+    blockers.push({
+      type: 'INSUFFICIENT_EVIDENCE_COVERAGE',
+      details: `Only ${pct(coverage.applicable_coverage_ratio)} of the applicable CQS weight was measured (${coverage.measured_weight.toFixed(2)} / ${coverage.applicable_weight.toFixed(2)}; ` +
+        `${coverage.na_excluded_weight.toFixed(2)} excluded as evidence-backed N/A); level ${gate_level} requires at least ${pct(minCoverage)}. See evidence_completeness.coverage_plan.`,
+      metric: 'applicable_coverage_ratio',
+      actual: coverage.applicable_coverage_ratio,
+      expected: minCoverage,
+      severity: 'HIGH'
+    });
+    requiredActions.push('Provide measured evidence for more CQS controls (evidence_completeness.coverage_plan lists the sensor, flag or attestation for each one).');
+    decisionRationale.push('Measured evidence coverage is below the level minimum.');
+  }
+
+  // Legacy nominal-weight floor: no longer a safety floor, but still enforced if a policy sets it.
   const minExecutedRatio = typeof rules.minimum_executed_weight_ratio === 'number' ? rules.minimum_executed_weight_ratio : null;
   if (minExecutedRatio !== null && executedApplicableRatio + 1e-9 < minExecutedRatio) {
     escalate(GATE_STATE_EVIDENCE_PENDING);
     blockers.push({
       type: 'INSUFFICIENT_EVIDENCE_COVERAGE',
-      details: `Only ${(executedApplicableRatio * 100).toFixed(1)}% of the nominal CQS weight was measured (PASS/FAIL); level ${gate_level} requires at least ${(minExecutedRatio * 100).toFixed(0)}%.`,
+      details: `Only ${pct(executedApplicableRatio)} of the nominal CQS weight was measured (PASS/FAIL); the policy requires at least ${pct(minExecutedRatio)}.`,
       metric: 'executed_applicable_weight_ratio',
       actual: executedApplicableRatio,
       expected: minExecutedRatio,
       severity: 'HIGH'
     });
     requiredActions.push('Provide measured evidence for more CQS controls before requesting release.');
-    decisionRationale.push('Measured evidence coverage is below the level minimum.');
+    decisionRationale.push('Measured nominal evidence coverage is below the policy minimum.');
+  }
+
+  // Security and data at 100%: every SEC control + MNT-02.1/02.2 executed (PASS/FAIL or backed N/A).
+  if (coverage.security_data.required && coverage.security_data.missing.length > 0) {
+    const missing = coverage.security_data.missing;
+    escalate(GATE_STATE_EVIDENCE_PENDING);
+    blockers.push({
+      type: 'SECURITY_DATA_CONTROLS_UNEXECUTED',
+      details: `Level ${gate_level} requires every security and data control to be executed (PASS/FAIL or evidence-backed N/A); missing: ${missing.join(', ')}.`,
+      controls: missing,
+      severity: 'HIGH'
+    });
+    requiredActions.push(`Execute the missing security/data control(s): ${missing.join(', ')} (see evidence_completeness.coverage_plan).`);
+    decisionRationale.push(`${missing.length} security/data control(s) were not executed.`);
   }
 
   // Step 2.5: Mandatory Required Controls Check (FAIL => BLOCKED, UNEXECUTED/missing => EVIDENCE_PENDING)
@@ -187,6 +241,7 @@ function evaluateGateDecision(params) {
       const ctrl = allEvaluatedControls[reqId];
       if (!ctrl) pendingRequired.push(reqId);
       else if (ctrl.status === 'FAIL') failingRequired.push(reqId);
+      else if (ctrl.status === 'N/A' && coverage._unbackedNa.has(reqId)) pendingRequired.push(reqId); // N/A without provenance is not evidence
       else if (ctrl.status !== 'PASS' && ctrl.status !== 'N/A') pendingRequired.push(reqId);
     }
 
@@ -474,6 +529,8 @@ function evaluateGateDecision(params) {
       excluded_weight: cqs_evaluation_result.summary.total_excluded_weight
     },
     evidence_completeness: {
+      ...publicCompleteness(coverage),
+      // Nominal-weight share (kept for compatibility): measured / nominal.
       executed_applicable_weight_ratio: executedApplicableRatio,
       minimum_executed_weight_ratio: minExecutedRatio,
       unexecuted_controls: unexecutedControlIds,
