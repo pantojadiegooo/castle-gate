@@ -74,6 +74,7 @@ Commands:
   attest                 Sign a manual-review attestation (reviewer key) for a manual-eligible control
   seal                   Verifiable "Protegido por Castle Gate" seal: issue | verify | widget | page (seal --help)
   report                 Client reports: monthly (signed HTML + JSON twin) | verify (report --help)
+  shield                 Runtime protection: middleware | firewall-rules | ingest | unblock | status (shield help)
   version                Print version and CQS specification metadata
   help                   Print this message
 
@@ -1726,6 +1727,7 @@ async function runCli(rawArgs, hooks = {}) {
   if (Array.isArray(rawArgs) && rawArgs[0] === 'monitor') return require('./monitor-cmd').runMonitorCli(rawArgs.slice(1).map(String));
   if (Array.isArray(rawArgs) && rawArgs[0] === 'seal') return require('./seal-cmd').runSeal(rawArgs.slice(1).map(String), hooks);
   if (Array.isArray(rawArgs) && rawArgs[0] === 'report') return require('./report-cmd').runReport(rawArgs.slice(1).map(String), hooks);
+  if (Array.isArray(rawArgs) && rawArgs[0] === 'shield') return require('./shield-cmd').runShield(rawArgs.slice(1).map(String));
   const args = parseArgs(rawArgs);
 
   if (args.errors.length > 0) {
