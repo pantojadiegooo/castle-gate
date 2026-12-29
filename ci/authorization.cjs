@@ -4,6 +4,10 @@ const ownerId = '238069192';
 const day = 86400000;
 const repository = 'pantojadiegooo/servicios-castillo';
 const maxApprovalSeconds = 3600;
+// A failure caused only by missing evidence (e.g. the Vercel deployment was not READY yet) is
+// re-evaluated after this window instead of after a day. It can only cause more evaluations.
+const PENDING_SUMMARY = 'Evidence pending: re-evaluated on the next scheduled run.';
+const pendingRecheckMs = 20 * 60000;
 
 function ownerDispatch(sha, env) {
   return typeof sha === 'string' && /^[a-f0-9]{40}$/.test(sha) &&
@@ -51,8 +55,8 @@ function current(check, sha, core, appId, now = Date.now()) {
   return check?.head_sha === sha && check.name === 'Castle Gate Central / C4' &&
     String(check.app?.id) === appId && check.external_id === core + ':' + sha &&
     check.status === 'completed' && ['success','failure'].includes(check.conclusion) &&
-    age >= 0 && age < day &&
+    age >= 0 && age < (check.conclusion === 'failure' && String(check.output?.summary || '').includes(PENDING_SUMMARY) ? pendingRecheckMs : day) &&
     (check.conclusion === 'failure' || (expiry > now && expiry <= completed + maxApprovalSeconds * 1000));
 }
 
-module.exports = {ownerDispatch, approvalMessage, approved, current};
+module.exports = {ownerDispatch, approvalMessage, approved, current, PENDING_SUMMARY};

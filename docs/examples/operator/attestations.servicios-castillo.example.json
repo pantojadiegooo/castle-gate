@@ -1,0 +1,15 @@
+[
+  {
+    "_comment": "PLANTILLA. Cada atestación se genera con `castle-gate attest` (firma Ed25519 del revisor) y se commitea en ci/operator/attestations/servicios-castillo.json en main protegido. Alcance por commit: vale solo para ese SHA exacto. Máximo 90 días. Controles elegibles: ACC-02.2, ACC-03.2, UX-01.2, UX-02.1, UX-02.2, SEC-03.1, SEC-03.2, REL-01.1, REL-01.2. Nunca sustituye un FAIL de un sensor. Este ejemplo NO tiene firma válida.",
+    "schema": "castle-gate/manual-attestation/v1",
+    "attestation_id": "ATT-ACC_02_2-<id>",
+    "control_id": "ACC-02.2",
+    "result": "PASS",
+    "scope": { "target_name": "pantojadiegooo/servicios-castillo", "commit_sha": "<sha completo de 40 hex>" },
+    "method": "Recorrido con teclado (Tab/Shift+Tab) en Chrome sobre el despliegue <url de Vercel>: foco visible en todos los controles",
+    "reviewed_at": "<ISO-8601>",
+    "expires_at": "<ISO-8601, <= 90 días>",
+    "reviewer": { "key_id": "ed25519:<key_id del anillo>" },
+    "signature": { "algorithm": "ed25519", "signature_base64": "PLACEHOLDER_SIGNATURE_DO_NOT_USE" }
+  }
+]

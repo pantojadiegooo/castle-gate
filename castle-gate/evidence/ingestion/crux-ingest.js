@@ -12,7 +12,9 @@
  *   legitimate for small sites. A metric missing from an otherwise valid record is N/A for the
  *   same reason. Field N/A never becomes FAIL, and lab data never substitutes field data.
  * - Any other API error body => UNEXECUTED (the query did not produce evidence).
- * - The record key (origin or url) must be https and on the --site-url host, else exit 3.
+ * - The record key (origin or url) must be https and on the --site-url host, else exit 3. With the
+ *   operator-only --crux-origin <origin> (the production origin while --site-url is a preview
+ *   deployment of the commit), the record key must be an ORIGIN record exactly equal to it.
  * - CrUX is a 28-day rolling window published with a lag; the record is stale when its
  *   collectionPeriod.lastDate is older than max-age + CRUX_PUBLICATION_LAG_HOURS => UNEXECUTED.
  * - No file given => the field controls are UNEXECUTED (never PASS).
@@ -87,7 +89,11 @@ function ingestCrux(file, opts) {
   const keyUrl = key.origin !== undefined ? key.origin : key.url;
   const u = parseHttpsUrl(keyUrl);
   if (!u) throw new IngestionError(`${where}: record.key origin/url must be https (got "${keyUrl}").`, FLAG);
-  if (u.host.toLowerCase() !== opts.siteHost) {
+  if (opts.cruxOrigin) {
+    if (key.origin === undefined || u.origin.toLowerCase() !== opts.cruxOrigin || String(key.origin).replace(/\/$/, '').toLowerCase() !== opts.cruxOrigin) {
+      throw new IngestionError(`${where}: CrUX record key "${keyUrl}" is not the --crux-origin "${opts.cruxOrigin}" origin record.`, FLAG);
+    }
+  } else if (u.host.toLowerCase() !== opts.siteHost) {
     throw new IngestionError(`${where}: CrUX record is for host "${u.host}", not --site-url host "${opts.siteHost}".`, FLAG);
   }
   if (key.formFactor !== undefined && !['PHONE', 'DESKTOP', 'TABLET'].includes(key.formFactor)) {

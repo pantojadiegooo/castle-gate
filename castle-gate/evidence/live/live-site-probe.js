@@ -17,6 +17,11 @@
  *   - Runs ONLY when the operator passes --live (never by default, never from repository config).
  *   - node:http / node:https / node:tls only; agent:false (no pooling), no cookie jar, no
  *     credentials, fixed User-Agent "Castle-Gate-Live/<version>", GET only.
+ *   - One operator-only exception (--live-bypass-header <name>): a single extra request header
+ *     whose VALUE comes only from the environment variable CASTLE_LIVE_BYPASS_HEADER_VALUE (never
+ *     argv), e.g. Vercel's `x-vercel-protection-bypass` for a protected preview deployment. It is
+ *     sent only over https to the exact --site-url host (never over plain http; redirects off the
+ *     host are never followed) and the value is redacted from every log, detail and the evidence.
  *   - 10 s per request, 60 s total, at most 20 network operations; redirects are never followed
  *     automatically: each Location is inspected, and only same-host https hops are followed.
  *   - Any network error / DNS failure / timeout => UNEXECUTED with the reason (never PASS).
@@ -45,6 +50,14 @@ const {
 } = require('../../analyzers/deploy-config-probe');
 
 const LIVE_SCHEMA = 'castle-gate/live-site/v1';
+const LIVE_BYPASS_ENV = 'CASTLE_LIVE_BYPASS_HEADER_VALUE';
+const REDACTED = '<redacted>';
+const MIN_BYPASS_VALUE_LENGTH = 16;
+const MAX_BYPASS_VALUE_LENGTH = 1024;
+// Header names an operator may never override: framing, identity of the request, cookies.
+const FORBIDDEN_EXTRA_HEADERS = new Set(['host', 'connection', 'keep-alive', 'upgrade', 'te', 'trailer', 'transfer-encoding',
+  'content-length', 'content-type', 'content-encoding', 'cookie', 'cookie2', 'user-agent', 'accept', 'accept-encoding',
+  'expect', 'origin', 'referer', 'forwarded', 'via']);
 const EVIDENCE_KIND = 'live_site_observation';
 const TOOL_NAME = 'Castle-Gate-Live';
 const SCOPE_STATEMENT = 'Observed state of the deployment at time T (observed_at), not proof that the scanned commit is what is deployed.';
@@ -132,15 +145,53 @@ function readLiveCa(caPath) {
 }
 
 /**
- * Validates the CLI live options. Throws LiveConfigError (CLI exit 3) on any invalid combination.
- * @param {{live?: boolean, livePaths?: string[], liveCaPath?: string|null, siteUrl?: string|null}} args
- * @returns {null | {siteUrl: string, paths: string[], ca: Object|null}}
+ * Validates the operator's extra header (name from argv, value ONLY from the environment).
+ * @returns {{name: string, value: string}}
  */
-function prepareLiveOptions(args = {}) {
+function readBypassHeader(name, env) {
+  const flag = '--live-bypass-header';
+  if (typeof name !== 'string' || !/^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$/.test(name)) {
+    throw new LiveConfigError(`"${String(name).slice(0, 80)}" is not a valid HTTP header name.`, flag);
+  }
+  const lower = name.toLowerCase();
+  if (FORBIDDEN_EXTRA_HEADERS.has(lower) || lower.startsWith('proxy-') || lower.startsWith('sec-') || lower.startsWith('content-')) {
+    throw new LiveConfigError(`header "${lower}" may not be overridden.`, flag);
+  }
+  const value = env && typeof env === 'object' ? env[LIVE_BYPASS_ENV] : undefined;
+  if (typeof value !== 'string' || value === '') {
+    throw new LiveConfigError(`requires the header value in the environment variable ${LIVE_BYPASS_ENV} (values are never read from argv).`, flag);
+  }
+  if (value.length < MIN_BYPASS_VALUE_LENGTH || value.length > MAX_BYPASS_VALUE_LENGTH || !/^[\x21-\x7e]+$/.test(value)) {
+    throw new LiveConfigError(`${LIVE_BYPASS_ENV} must be ${MIN_BYPASS_VALUE_LENGTH}..${MAX_BYPASS_VALUE_LENGTH} visible ASCII characters (no spaces or control characters).`, flag);
+  }
+  return Object.freeze({ name: lower, value });
+}
+
+/** Deep copy with every occurrence of `secret` in strings (values and keys) replaced by <redacted>. */
+function redactSecret(value, secret) {
+  if (!secret) return value;
+  if (typeof value === 'string') return value.split(secret).join(REDACTED);
+  if (Array.isArray(value)) return value.map(v => redactSecret(v, secret));
+  if (value && typeof value === 'object' && !Buffer.isBuffer(value)) {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[redactSecret(k, secret)] = redactSecret(v, secret);
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Validates the CLI live options. Throws LiveConfigError (CLI exit 3) on any invalid combination.
+ * @param {{live?: boolean, livePaths?: string[], liveCaPath?: string|null, siteUrl?: string|null, liveBypassHeader?: string|null}} args
+ * @param {Object} [env] environment holding CASTLE_LIVE_BYPASS_HEADER_VALUE (only read with --live-bypass-header)
+ * @returns {null | {siteUrl: string, paths: string[], ca: Object|null, extraHeader?: {name: string, value: string}}}
+ */
+function prepareLiveOptions(args = {}, env = {}) {
   const livePaths = Array.isArray(args.livePaths) ? args.livePaths : [];
   if (!args.live) {
     if (livePaths.length > 0) throw new LiveConfigError('requires --live.', '--live-path');
     if (args.liveCaPath) throw new LiveConfigError('requires --live.', '--live-ca');
+    if (args.liveBypassHeader !== undefined && args.liveBypassHeader !== null) throw new LiveConfigError('requires --live.', '--live-bypass-header');
     return null;
   }
   if (!args.siteUrl) throw new LiveConfigError('requires --site-url <https url> naming the deployed site to observe.', '--live');
@@ -152,7 +203,9 @@ function prepareLiveOptions(args = {}) {
   if (livePaths.length > MAX_EXTRA_PATHS) throw new LiveConfigError(`at most ${MAX_EXTRA_PATHS} paths may be given (got ${livePaths.length}).`, '--live-path');
   const paths = Array.from(new Set(livePaths.map(normalizeLivePath)));
   const ca = args.liveCaPath ? readLiveCa(args.liveCaPath) : null;
-  return { siteUrl: args.siteUrl, paths, ca };
+  const out = { siteUrl: args.siteUrl, paths, ca };
+  if (args.liveBypassHeader !== undefined && args.liveBypassHeader !== null) out.extraHeader = readBypassHeader(args.liveBypassHeader, env);
+  return out;
 }
 
 // =============================================================================
@@ -201,6 +254,9 @@ function makeContext(opts) {
     used: 0,
     now: nowFn,
     startMs,
+    // Operator extra header: attached only to https requests, which always go to ctx.hostname/ctx.site.host.
+    extraHeader: opts.extraHeader && typeof opts.extraHeader.name === 'string' && typeof opts.extraHeader.value === 'string'
+      ? { name: opts.extraHeader.name.toLowerCase(), value: opts.extraHeader.value } : null,
     log: []
   };
 }
@@ -407,6 +463,11 @@ function fetchOnce(ctx, { scheme, path, label, accept }) {
         Connection: 'close'
       }
     };
+    if (scheme === 'https' && ctx.extraHeader) {
+      // Exact audited host only: this request connects to ctx.hostname:ctx.port with Host ctx.site.host;
+      // never over plain http, and off-host redirects are never followed (inspectLocation).
+      options.headers[ctx.extraHeader.name] = ctx.extraHeader.value;
+    }
     if (scheme === 'https') {
       Object.assign(options, { servername: ctx.servername, rejectUnauthorized: true, minVersion: 'TLSv1.2', ...(ctx.trust ? { ca: ctx.trust } : {}) });
     }
@@ -894,7 +955,9 @@ async function runLiveSiteProbe(opts) {
 
   const finishedAt = new Date(ctx.now()).toISOString();
   const plaintextServed = controls['SEC-01.2'].plaintext_served === true;
-  const observation = {
+  const secret = ctx.extraHeader ? ctx.extraHeader.value : null;
+  if (secret) for (const id of Object.keys(controls)) controls[id] = redactSecret(controls[id], secret);
+  let observation = {
     schema: LIVE_SCHEMA,
     tool: TOOL_NAME,
     tool_version: ctx.userAgent.split('/')[1],
@@ -910,9 +973,12 @@ async function runLiveSiteProbe(opts) {
     tls_unverified: rawHs,
     requests: ctx.log.filter(e => e.kind === 'http'),
     notes,
+    ...(ctx.extraHeader ? { extra_request_header: { name: ctx.extraHeader.name, value: REDACTED, value_source: `env:${LIVE_BYPASS_ENV}`, sent_to: `https://${ctx.siteHost}` } } : {}),
     verdicts: Object.fromEntries(Object.entries(controls).map(([id, c]) => [id, c.status]))
   };
+  if (secret) observation = redactSecret(observation, secret);
   const canonical = canonicalize(observation);
+  if (secret && canonical.includes(secret)) throw new Error('live probe: redaction of the extra request header failed');
   const sha256 = crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
   for (const c of Object.values(controls)) Object.assign(c, { observed_at: observedAt, observation_sha256: sha256, scope: SCOPE_STATEMENT });
   return {
@@ -998,6 +1064,8 @@ function liveBinding(live) {
 
 module.exports = {
   LIVE_SCHEMA,
+  LIVE_BYPASS_ENV,
+  redactSecret,
   LIVE_CONTROLS,
   SCOPE_STATEMENT,
   REQUEST_TIMEOUT_MS,

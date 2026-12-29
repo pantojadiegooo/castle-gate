@@ -42,7 +42,7 @@ const { loadCastleGateConfig } = require('../config/config-loader');
 const { verifyCommitAgainstHead } = require('../evidence/git-resolver');
 const { resolveApproverTrustRing } = require('../policy/approver-trust-ring');
 const { loadOperatorReports, applyIngestedEvidence, IngestionError, DEFAULT_REPORT_MAX_AGE_HOURS } = require('../evidence/ingestion');
-const { prepareLiveOptions, runLiveSiteProbe, applyLiveEvidence, liveBinding, LiveConfigError } = require('../evidence/live/live-site-probe');
+const { prepareLiveOptions, runLiveSiteProbe, applyLiveEvidence, liveBinding, LiveConfigError, LIVE_BYPASS_ENV } = require('../evidence/live/live-site-probe');
 const manualAttestation = require('../policy/manual-attestation');
 const { loadOperatorAllowlist } = require('../secrets');
 
@@ -159,6 +159,9 @@ in the scanned repository; each report's SHA-256 is bound into the signed eviden
                              (median per URL, worst URL wins). Requires --site-url.
   --crux <file>              CrUX API records:queryRecord response JSON (NOT_FOUND => field N/A).
                              Requires --site-url.
+  --crux-origin <origin>     Operator-only: the https origin the CrUX record must be for (e.g. the production
+                             origin while --site-url is a preview deployment). The record key must equal it
+                             exactly; staleness rules are unchanged. Without it the record must be on --site-url's host.
   --sarif <file>             SARIF 2.1.0 from Semgrep, Gitleaks or TruffleHog; repeatable.
                              (verify: the single SARIF report bound to the certificate.)
   --site-url <https url>     Audited site; every Lighthouse/CrUX report must be for this host.
@@ -182,6 +185,10 @@ Live-site evidence (scan; opt-in, never enabled by default or by repository conf
                              deployment's state at that time, not proof that this commit is deployed. Requires --site-url.
   --live-path <path>         Same-origin page to observe besides the home page (repeatable, max 5); replaces sitemap discovery.
   --live-ca <pem>            Extra CA certificate(s) ADDED to the default trust (private CA / testing only).
+  --live-bypass-header <name>  Operator-only: send ONE extra request header named <name> (e.g.
+                             x-vercel-protection-bypass) whose value is read from the environment variable
+                             ${LIVE_BYPASS_ENV} (never from argv). Sent only over https to the exact --site-url host
+                             (never over plain http, never off-host); redacted in every log and in the evidence.
 
 License compliance & repository hygiene:
   --license-policy <path>    scan: operator license policy JSON (castle-gate/license-policy/v1: allow, deny,
@@ -255,6 +262,7 @@ const FLAG_SPECS = (() => {
   def(['--sarif'], 'sarifPaths', 'list');
   def(['--lighthouse'], 'lighthousePaths', 'list');
   def(['--crux'], 'cruxPath', 'string');
+  def(['--crux-origin'], 'cruxOrigin', 'string');
   def(['--site-url'], 'siteUrl', 'string');
   def(['--report-max-age-hours'], 'reportMaxAgeHours', 'float', [1, 8760]);
   def(['--secrets-allowlist'], 'secretsAllowlistPath', 'string');
@@ -263,6 +271,7 @@ const FLAG_SPECS = (() => {
   def(['--live'], 'live', 'bool');
   def(['--live-path'], 'livePaths', 'list');
   def(['--live-ca'], 'liveCaPath', 'string');
+  def(['--live-bypass-header'], 'liveBypassHeader', 'string');
   def(['--sbom'], 'sbomPath', 'string');
   def(['--license-policy'], 'licensePolicyPath', 'string');
   def(['--html', '--report'], 'reportHtmlPath', 'string');
@@ -1224,6 +1233,7 @@ async function cmdScan(args, hooks) {
     ingestion = loadOperatorReports({
       lighthouse: args.lighthousePaths,
       crux: args.cruxPath,
+      cruxOrigin: args.cruxOrigin,
       sarif: args.sarifPaths,
       siteUrl: args.siteUrl,
       maxAgeHours: args.reportMaxAgeHours,
@@ -1236,7 +1246,7 @@ async function cmdScan(args, hooks) {
   }
   let liveOptions;
   try {
-    liveOptions = prepareLiveOptions(args);
+    liveOptions = prepareLiveOptions(args, process.env);
   } catch (err) {
     if (err instanceof LiveConfigError) return cliError(`Live probe rejected: ${err.message}`);
     throw err;
@@ -1769,10 +1779,10 @@ async function runCli(rawArgs, hooks = {}) {
   }
 
   if (args.command !== 'scan' && args.command !== 'help' && args.command !== 'version') {
-    const scanOnly = [['--lighthouse', args.lighthousePaths.length > 0], ['--crux', args.cruxPath], ['--site-url', args.siteUrl && args.command !== 'attest'],
+    const scanOnly = [['--lighthouse', args.lighthousePaths.length > 0], ['--crux', args.cruxPath], ['--crux-origin', args.cruxOrigin], ['--site-url', args.siteUrl && args.command !== 'attest'],
       ['--report-max-age-hours', args.reportMaxAgeHours !== null], ['--attestations', args.attestationsPath],
       ['--live', args.live], ['--live-path', args.livePaths.length > 0], ['--live-ca', args.liveCaPath],
-      ['--secrets-allowlist', args.secretsAllowlistPath], ['--secrets-max-commits', args.secretsMaxCommits !== null],
+      ['--live-bypass-header', args.liveBypassHeader], ['--secrets-allowlist', args.secretsAllowlistPath], ['--secrets-max-commits', args.secretsMaxCommits !== null],
       ['--secrets-min-history-depth', args.secretsMinHistoryDepth !== null]];
     for (const [flag, used] of scanOnly) {
       if (used) return cliError(`${flag} is only valid for "scan".`);

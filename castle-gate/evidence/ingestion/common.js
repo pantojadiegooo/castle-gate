@@ -96,6 +96,21 @@ function resolveSiteHost(siteUrl) {
   return u.host.toLowerCase();
 }
 
+/**
+ * Validates an operator https ORIGIN (scheme + host[:port] only: no path other than "/", no query,
+ * fragment or credentials). Returns the canonical origin, e.g. "https://grupocastillo.lat".
+ */
+function resolveOrigin(value, flag) {
+  const u = parseHttpsUrl(value);
+  if (!u || (u.pathname !== '/' && u.pathname !== '') || u.search || u.hash || /[?#]/.test(String(value))) {
+    throw new IngestionError(`must be an https origin without path, query, fragment or credentials (got "${value}").`, flag);
+  }
+  if (String(value).replace(/\/$/, '').toLowerCase() !== u.origin.toLowerCase()) {
+    throw new IngestionError(`"${value}" is not in canonical origin form (expected "${u.origin}").`, flag);
+  }
+  return u.origin.toLowerCase();
+}
+
 /** True when `child` resolves inside `parent` (used to flag reports stored in the scanned target). */
 function isInside(parent, child) {
   if (!parent || !child) return false;
@@ -139,6 +154,7 @@ module.exports = {
   expandFileOrDir,
   parseHttpsUrl,
   resolveSiteHost,
+  resolveOrigin,
   isInside,
   upperMedian,
   rankOf,

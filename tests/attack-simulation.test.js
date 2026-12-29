@@ -24,7 +24,7 @@ const GATE = path.join(ROOT, 'bin', 'castle-gate.js');
 const VERIFY = path.join(ROOT, 'bin', 'castle-verify.js');
 const PROD = path.join(ROOT, 'ci', 'production-policy.json');
 const PROJECT = 'pantojadiegooo/servicios-castillo';
-const { approved, current } = require('../ci/authorization.cjs');
+const { approved, current, approvalMessage } = require('../ci/authorization.cjs');
 
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'castle-redteam-'));
 const env = { PATH: process.env.PATH, HOME: work, GIT_CONFIG_NOSYSTEM: '1' };
@@ -219,20 +219,32 @@ describe('Red team — secrets the attacker tries to smuggle past the native sca
 
 describe('Red team — approval and check-run replay against the bridge', () => {
   const owner = { GITHUB_REPOSITORY: 'pantojadiegooo/castle-gate', GITHUB_REF: 'refs/heads/main', GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_ACTOR_ID: '238069192', GITHUB_RUN_ATTEMPT: '1' };
-  const A = 'a'.repeat(40), B = 'b'.repeat(40);
+  const A = 'a'.repeat(40), B = 'b'.repeat(40), CORE = 'c'.repeat(40), MANIFEST = 'd'.repeat(64);
+  // Separately signed owner approval (castle-gate/production-approval/v1), as the bridge requires.
+  const approver = crypto.generateKeyPairSync('ed25519');
+  const pubPem = approver.publicKey.export({ type: 'spki', format: 'pem' });
+  function proof(sha, expires = Math.floor(Date.now() / 1000) + 600) {
+    const nonce = crypto.randomBytes(16).toString('hex');
+    const sig = crypto.sign(null, approvalMessage(sha, CORE, MANIFEST, expires, nonce), approver.privateKey).toString('base64url');
+    return `${expires}.${nonce}.${MANIFEST}.${sig}`;
+  }
+  const signedEnv = (sha, extra = {}) => ({ ...owner, APPROVED_SHA: sha, APPROVAL_PROOF: proof(sha), APPROVER_PUBLIC_KEY: pubPem, ...extra });
 
   it('B1: owner approves SHA A, attacker force-pushes SHA B — B is not approved', () => {
-    assert.strictEqual(approved(A, { ...owner, APPROVED_SHA: A }), true, 'control');
-    assert.strictEqual(approved(B, { ...owner, APPROVED_SHA: A }), false);
+    assert.ok(approved(A, CORE, MANIFEST, signedEnv(A)), 'control');
+    assert.strictEqual(approved(B, CORE, MANIFEST, signedEnv(A)), null);
+    assert.strictEqual(approved(B, CORE, MANIFEST, { ...signedEnv(A), APPROVED_SHA: B }), null, 'proof signed for A cannot approve B');
   });
   it('B2: re-running a failed approval (attempt 2), another actor, a PR branch or a fork — not approved', () => {
     for (const patch of [{ GITHUB_RUN_ATTEMPT: '2' }, { GITHUB_ACTOR_ID: '1' }, { GITHUB_REF: 'refs/heads/attack' },
       { GITHUB_REPOSITORY: 'evil/castle-gate' }, { GITHUB_EVENT_NAME: 'schedule' }, { GITHUB_EVENT_NAME: 'pull_request' }])
-      assert.strictEqual(approved(A, { ...owner, APPROVED_SHA: A, ...patch }), false, JSON.stringify(patch));
+      assert.strictEqual(approved(A, CORE, MANIFEST, signedEnv(A, patch)), null, JSON.stringify(patch));
   });
   it('B3: a check from another app, another engine commit, another SHA or older than 24 h is not reused', () => {
     const now = Date.parse('2026-12-28T12:00:00Z');
-    const good = { head_sha: A, name: 'Castle Gate Central / C4', app: { id: 42 }, external_id: B + ':' + A, status: 'completed', conclusion: 'success', completed_at: '2026-12-28T11:00:00Z' };
+    const expires = Math.floor(Date.parse('2026-12-28T12:20:00Z') / 1000);
+    const good = { head_sha: A, name: 'Castle Gate Central / C4', app: { id: 42 }, external_id: B + ':' + A, status: 'completed', conclusion: 'success', completed_at: '2026-12-28T11:30:00Z',
+      output: { summary: `Central C4 passed. Approval expires: ${expires}. KMS receipt SHA-256: ${'e'.repeat(64)}` } };
     assert.strictEqual(current(good, A, B, '42', now), true, 'control');
     for (const patch of [{ app: { id: 7 } }, { external_id: 'c'.repeat(40) + ':' + A }, { head_sha: B }, { completed_at: '2026-12-27T10:00:00Z' },
       { completed_at: '2026-12-28T13:00:00Z' }, { status: 'in_progress' }, { conclusion: 'neutral' }, { name: 'Castle Gate Central / C4 ' }])

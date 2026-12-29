@@ -63,7 +63,7 @@ const PRODUCERS = Object.freeze({
   deploy_config: { label: 'deploy-config probe', how: 'commit the deploy config the probe reads (vercel.json / netlify.toml / _headers / astro.config.*)' },
   live: { label: 'live-site probe', how: '--live --site-url <https url>' },
   lighthouse: { label: 'Lighthouse lab report', how: '--lighthouse <lhr.json|dir> --site-url <https url>' },
-  crux: { label: 'CrUX field data', how: '--crux <queryRecord.json> --site-url <https url> (NOT_FOUND => evidence-backed N/A)' },
+  crux: { label: 'CrUX field data', how: '--crux <queryRecord.json> --site-url <https url> [--crux-origin <production https origin>] (no CrUX query, e.g. no API key => UNEXECUTED; NOT_FOUND => evidence-backed N/A)' },
   sarif: { label: 'SARIF (Semgrep / Gitleaks / TruffleHog)', how: '--sarif <report.sarif>' },
   dependency_audit: { label: 'dependency audit', how: 'dependency audit (runs in scan): commit package-lock.json and let it reach the advisory sources (or --offline --intel-dir <snapshots>)' },
   attestation: { label: 'signed manual attestation', how: 'castle-gate attest --control <id> --result PASS|FAIL|N/A ... then scan --attestations <file> --trust-ring <ring>' }

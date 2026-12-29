@@ -20,7 +20,7 @@
 'use strict';
 
 const {
-  IngestionError, readOperatorFile, expandFileOrDir, resolveSiteHost, isInside, worstOf, unexecuted
+  IngestionError, readOperatorFile, expandFileOrDir, resolveSiteHost, resolveOrigin, isInside, worstOf, unexecuted
 } = require('./common');
 const { LIGHTHOUSE_CONTROLS, parseLighthouseRun, evaluateLighthouseRuns } = require('./lighthouse-ingest');
 const { CRUX_CONTROLS, ingestCrux } = require('./crux-ingest');
@@ -38,7 +38,7 @@ function asList(v) {
 
 /**
  * Phase 1: read + validate. Throws IngestionError on any invalid input.
- * @param {{lighthouse?: string[]|string, crux?: string, sarif?: string[]|string, siteUrl?: string,
+ * @param {{lighthouse?: string[]|string, crux?: string, cruxOrigin?: string, sarif?: string[]|string, siteUrl?: string,
  *          maxAgeHours?: number, commit?: string, targetDir?: string, nowMs?: number}} opts
  */
 function loadOperatorReports(opts = {}) {
@@ -56,6 +56,12 @@ function loadOperatorReports(opts = {}) {
   if (opts.siteUrl) siteHost = resolveSiteHost(opts.siteUrl);
   if ((lighthouseArgs.length > 0 || cruxArg) && !siteHost) {
     throw new IngestionError('--site-url <https url> is required with --lighthouse / --crux so every report can be bound to the audited site.', '--site-url');
+  }
+  // Operator-only: field data describes the production ORIGIN, not the commit's preview URL.
+  let cruxOrigin = null;
+  if (opts.cruxOrigin !== undefined && opts.cruxOrigin !== null) {
+    if (!cruxArg) throw new IngestionError('requires --crux <queryRecord-response.json>.', '--crux-origin');
+    cruxOrigin = resolveOrigin(opts.cruxOrigin, '--crux-origin');
   }
 
   const bindings = [];
@@ -93,8 +99,8 @@ function loadOperatorReports(opts = {}) {
   let crux = null;
   if (cruxArg) {
     const file = readOperatorFile(cruxArg, '--crux');
-    crux = ingestCrux(file, { siteHost, nowMs, maxAgeMs, maxAgeHours });
-    crux.binding = bind('--crux', file, { kind: 'crux-query-record', tool: 'Chrome UX Report', ...crux.meta });
+    crux = ingestCrux(file, { siteHost, cruxOrigin, nowMs, maxAgeMs, maxAgeHours });
+    crux.binding = bind('--crux', file, { kind: 'crux-query-record', tool: 'Chrome UX Report', ...(cruxOrigin ? { crux_origin: cruxOrigin } : {}), ...crux.meta });
   }
 
   const sarif = [];
