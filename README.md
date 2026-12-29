@@ -113,6 +113,26 @@ Reports are read only from these operator flags (never discovered in the scanned
 
 Without a report, its controls are UNEXECUTED, never PASS. An external PASS never overrides a native FAIL or UNEXECUTED (precedence FAIL > UNEXECUTED > PASS > N/A). The Action takes the same reports as the inputs `lighthouse`, `crux`, `sarif` (one path per line), `site-url` and `report-max-age-hours`.
 
+### Observing the deployed site (`--live`)
+```bash
+castle-gate scan --dir . --level C4 --commit "$(git rev-parse HEAD)" \
+  --site-url https://www.example.com --live [--live-path /pricing --live-path /contact]
+```
+Opt-in only: the live sensor runs when the operator passes `--live` (Action input `live: 'true'`, paths as `live-path`, one per line); it is never enabled by default or by repository config. It uses `node:tls`/`node:https`/`node:http` only, sends GET requests with the fixed User-Agent `Castle-Gate-Live/<version>`, no cookies or credentials, 10 s per request, 60 s and at most 20 network operations in total, and never follows a redirect it has not inspected (only same-host https hops are followed). `--site-url` must be the canonical https host: redirects to another host are recorded and fail SEC-01.2.
+
+| Control | PASS only when | FAIL when |
+| :--- | :--- | :--- |
+| SEC-01.1 | SNI handshake validates the chain (`rejectUnauthorized`), hostname matches, TLS ≥ 1.2, certificate valid ≥ 30 days | any of those is false (subject, issuer, validTo, protocol, cipher and SHA-256 fingerprint are recorded) |
+| SEC-01.2 | `http://host/` answers 301/308 to `https://<same host>` | 2xx over plain HTTP (also triggers GB-01), temporary 302/307, other host, non-https Location |
+| SEC-02.1–02.6, SEC-05.3, PER-05.1 | the home page and up to 5 same-origin pages (`sitemap.xml` / `sitemap-index.xml`, or `--live-path`) pass the **same validators as the deploy-config probe**; a CSP nonce must change between responses | any observed page fails a rule |
+| PER-04.3 | every compressible text response ≥ 1400 bytes is `br` or `gzip` (request advertises `Accept-Encoding: br, gzip`) | one is not |
+| PER-04.4 | ALPN negotiates `h2` | only HTTP/1.1 (an `Alt-Svc` h3 advertisement is UNEXECUTED: it cannot be verified) |
+| SEC-05.2 | two random `/castle-gate-<hex>` paths show no stack trace, debug dump or debug header (a soft-404 200 is a warning) | stack-trace / debug patterns (`at fn (file:line)`, `Traceback`, `node_modules/`, `ORA-`, `SQLSTATE`, ...) in any error response |
+
+DNS failures, refused connections and timeouts are UNEXECUTED, never PASS. If TLS does not validate, no HTTP request is sent and every header control is UNEXECUTED. Merge follows FAIL > UNEXECUTED > PASS > N/A: a live FAIL beats a config PASS; a live PASS never clears a native FAIL or UNEXECUTED (it is recorded as `live_observation`), because the live site is **the observed state of the deployment at time T, not proof that the scanned commit is what is deployed**. The full observation (requests, statuses, headers with cookie values redacted, TLS facts, timestamps) is stored in `gate_evidence.live_site` with the SHA-256 of its RFC 8785 canonical JSON, and listed in `gate_evidence.ingested_reports` as `--live`.
+
+`--live-ca <pem>` adds CA certificates to the default trust (it never replaces it). Use it only for private CAs or tests; the CA file's fingerprints are recorded in the observation.
+
 ### Reevaluating a signed package against new threat intelligence
 ```bash
 castle-gate reevaluate \

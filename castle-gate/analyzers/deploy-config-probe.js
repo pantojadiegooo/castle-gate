@@ -983,6 +983,13 @@ module.exports = {
   validateHsts,
   validateReferrerPolicy,
   validatePermissionsPolicy,
+  // shared with the live-site sensor so config and live observations use identical rules
+  validateNosniff,
+  validateXfo,
+  validateFrameAncestors,
+  parseCsp,
+  cacheDirectives,
+  LONG_CACHE_MIN_MAX_AGE,
   isVercelCatchAll,
   isAssetScopedPattern
 };

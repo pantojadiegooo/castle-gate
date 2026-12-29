@@ -85,9 +85,12 @@ function buildScanArgs(env = process.env) {
   const sarifList = readInput('sarif', env).split(/\r?\n/).map(v => v.trim()).filter(Boolean);
   const siteUrl = readInput('site-url', env);
   const reportMaxAge = readInput('report-max-age-hours', env);
+  // Live-site observation: opt-in only through the workflow input, never from repository config.
+  const live = parseBooleanInput('live', readInput('live', env));
+  const livePaths = readInput('live-path', env).split(/\r?\n/).map(v => v.trim()).filter(Boolean);
 
   const checked = [['directory', directory], ['output-dir', outputDir], ['environment', environment], ['project-name', projectName], ['commit', commit], ['signing-key', signingKey],
-    ['lighthouse', lighthouse], ['crux', crux], ['site-url', siteUrl], ['report-max-age-hours', reportMaxAge], ...sarifList.map(v => ['sarif', v])];
+    ['lighthouse', lighthouse], ['crux', crux], ['site-url', siteUrl], ['report-max-age-hours', reportMaxAge], ...sarifList.map(v => ['sarif', v]), ...livePaths.map(v => ['live-path', v])];
   for (const [name, value] of checked) {
     if (/[\r\n\0]/.test(value)) throw Object.assign(new Error(`Input "${name}" contains control characters.`), { exitCode: EXIT_CLI_ERROR });
     if (value.startsWith('-')) throw Object.assign(new Error(`Input "${name}" may not start with "-".`), { exitCode: EXIT_CLI_ERROR });
@@ -103,6 +106,8 @@ function buildScanArgs(env = process.env) {
   for (const v of sarifList) argv.push('--sarif', v);
   if (siteUrl) argv.push('--site-url', siteUrl);
   if (reportMaxAge) argv.push('--report-max-age-hours', reportMaxAge);
+  if (live) argv.push('--live');
+  for (const v of livePaths) argv.push('--live-path', v);
   return { argv, level };
 }
 

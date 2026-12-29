@@ -50,6 +50,13 @@ inputs:
   report-max-age-hours:
     description: 'Maximum age in hours of ingested reports (from fetchTime); older reports are UNEXECUTED. Defaults to 24.'
     required: false
+  live:
+    description: 'Observe the deployed site-url ("true" or "false"): TLS, HTTP->HTTPS redirect, security headers, caching, compression, HTTP/2 and 404 error leakage. Requires site-url. GET only, no credentials, 60 s / 20 requests max; network errors are UNEXECUTED. Records the deployment state at that time, not proof that this commit is deployed.'
+    required: false
+    default: 'false'
+  live-path:
+    description: 'Optional same-origin paths (one per line, max 5) observed with live besides the home page; replaces sitemap discovery.'
+    required: false
 
 outputs:
   gate-decision:

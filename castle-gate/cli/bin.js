@@ -40,6 +40,7 @@ const { loadCastleGateConfig } = require('../config/config-loader');
 const { verifyCommitAgainstHead } = require('../evidence/git-resolver');
 const { resolveApproverTrustRing } = require('../policy/approver-trust-ring');
 const { loadOperatorReports, applyIngestedEvidence, IngestionError, DEFAULT_REPORT_MAX_AGE_HOURS } = require('../evidence/ingestion');
+const { prepareLiveOptions, runLiveSiteProbe, applyLiveEvidence, liveBinding, LiveConfigError } = require('../evidence/live/live-site-probe');
 
 const EXIT_PASSED = 0;
 const EXIT_BLOCKED = 1;
@@ -148,6 +149,16 @@ in the scanned repository; each report's SHA-256 is bound into the signed eviden
                              (verify: the single SARIF report bound to the certificate.)
   --site-url <https url>     Audited site; every Lighthouse/CrUX report must be for this host.
   --report-max-age-hours <n> Maximum report age from fetchTime (default ${DEFAULT_REPORT_MAX_AGE_HOURS}); stale => UNEXECUTED
+
+Live-site evidence (scan; opt-in, never enabled by default or by repository config):
+  --live                     Observe the deployed --site-url: TLS (SEC-01.1), HTTP->HTTPS (SEC-01.2), security
+                             headers (SEC-02.x, SEC-05.3), caching (PER-05.1), compression (PER-04.3), HTTP/2
+                             (PER-04.4) and error leakage on random 404 paths (SEC-05.2). GET only, no cookies or
+                             credentials, 10 s per request, 60 s and 20 requests in total. Network errors =>
+                             UNEXECUTED. The observation is bound by SHA-256 in gate_evidence.live_site: it is the
+                             deployment's state at that time, not proof that this commit is deployed. Requires --site-url.
+  --live-path <path>         Same-origin page to observe besides the home page (repeatable, max 5); replaces sitemap discovery.
+  --live-ca <pem>            Extra CA certificate(s) ADDED to the default trust (private CA / testing only).
 `;
 
 function printUsage(stream = process.stdout) {
@@ -196,6 +207,9 @@ const FLAG_SPECS = (() => {
   def(['--crux'], 'cruxPath', 'string');
   def(['--site-url'], 'siteUrl', 'string');
   def(['--report-max-age-hours'], 'reportMaxAgeHours', 'float', [1, 8760]);
+  def(['--live'], 'live', 'bool');
+  def(['--live-path'], 'livePaths', 'list');
+  def(['--live-ca'], 'liveCaPath', 'string');
   def(['--sbom'], 'sbomPath', 'string');
   def(['--html', '--report'], 'reportHtmlPath', 'string');
   def(['--sign'], 'sign', 'bool');
@@ -1114,6 +1128,13 @@ async function cmdScan(args, hooks) {
     if (err instanceof IngestionError) return cliError(`Report ingestion rejected: ${err.message}`);
     throw err;
   }
+  let liveOptions;
+  try {
+    liveOptions = prepareLiveOptions(args);
+  } catch (err) {
+    if (err instanceof LiveConfigError) return cliError(`Live probe rejected: ${err.message}`);
+    throw err;
+  }
   for (const b of ingestion.bindings) {
     console.error(`[INGEST] ${b.flag} ${b.path} sha256=${b.sha256}${b.stale ? ' (STALE)' : ''}`);
     if (b.inside_scanned_target) console.error(`[INGEST WARNING] ${b.path} lives inside the scanned target; make sure it was produced by this pipeline, not committed to the repository.`);
@@ -1216,8 +1237,18 @@ async function cmdScan(args, hooks) {
     scanResult.detailed_findings['IacAdapter'] = iacEvidence.findings;
   }
 
+  // Live-site observation (only with --live); merged before ingestion so placeholders cannot mask it.
+  let live = null;
+  if (liveOptions) {
+    live = await runLiveSiteProbe(liveOptions);
+    applyLiveEvidence(scanResult, live);
+    console.error(`[LIVE] ${live.site_host} observed at ${live.observed_at} sha256=${live.sha256} (${live.observation.limits.requests_used} requests): ` +
+      Object.entries(live.controls).map(([id, c]) => `${id}=${c.status}`).join(' '));
+  }
+
   // Map ingested reports and the dependency audit to CQS controls (bound into gate_evidence).
   applyIngestedEvidence(scanResult, ingestion, { gateLevel: level, dependencyAudit: dependency.audit, targetDir });
+  if (live) scanResult.gate_evidence.ingested_reports.push(liveBinding(live));
 
   const supplyChainEvidence = {
     dependency_audit: dependency.audit,
@@ -1515,7 +1546,8 @@ async function runCli(rawArgs, hooks = {}) {
   }
 
   if (args.command !== 'scan' && args.command !== 'help' && args.command !== 'version') {
-    const scanOnly = [['--lighthouse', args.lighthousePaths.length > 0], ['--crux', args.cruxPath], ['--site-url', args.siteUrl], ['--report-max-age-hours', args.reportMaxAgeHours !== null]];
+    const scanOnly = [['--lighthouse', args.lighthousePaths.length > 0], ['--crux', args.cruxPath], ['--site-url', args.siteUrl], ['--report-max-age-hours', args.reportMaxAgeHours !== null],
+      ['--live', args.live], ['--live-path', args.livePaths.length > 0], ['--live-ca', args.liveCaPath]];
     for (const [flag, used] of scanOnly) {
       if (used) return cliError(`${flag} is only valid for "scan".`);
     }
