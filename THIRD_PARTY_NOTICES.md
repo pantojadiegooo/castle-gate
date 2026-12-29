@@ -39,6 +39,10 @@ SOFTWARE.
 
 ## Not used
 
+- Retire.js (Apache-2.0, https://github.com/RetireJS/retire.js): used only as a cross-check of which
+  client-side libraries matter. No Retire.js repository data, regular expression or text was copied;
+  `castle-gate/hunter/signatures.js` is a short original list written from vendor release notes and
+  public CVE/GHSA records.
 - TruffleHog (AGPL-3.0): no code, detector or regular expression was copied. Castle Gate only shares
   the general, unprotectable idea of keyword-gated detection; its own rules
   (`castle-gate/secrets/rules/castle-rules.js`) are original work.

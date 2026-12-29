@@ -1728,6 +1728,7 @@ async function runCli(rawArgs, hooks = {}) {
   if (Array.isArray(rawArgs) && rawArgs[0] === 'seal') return require('./seal-cmd').runSeal(rawArgs.slice(1).map(String), hooks);
   if (Array.isArray(rawArgs) && rawArgs[0] === 'report') return require('./report-cmd').runReport(rawArgs.slice(1).map(String), hooks);
   if (Array.isArray(rawArgs) && rawArgs[0] === 'shield') return require('./shield-cmd').runShield(rawArgs.slice(1).map(String));
+  if (Array.isArray(rawArgs) && rawArgs[0] === 'hunter') return require('./hunter-cmd').runHunterCli(rawArgs.slice(1).map(String));
   const args = parseArgs(rawArgs);
 
   if (args.errors.length > 0) {
