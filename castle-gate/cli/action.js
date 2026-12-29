@@ -85,9 +85,16 @@ function buildScanArgs(env = process.env) {
   const sarifList = readInput('sarif', env).split(/\r?\n/).map(v => v.trim()).filter(Boolean);
   const siteUrl = readInput('site-url', env);
   const reportMaxAge = readInput('report-max-age-hours', env);
+  // Signed manual-review attestations + the operator Approver Trust Ring that authorizes reviewers.
+  const attestations = readInput('attestations', env);
+  const trustRing = readInput('trust-ring', env);
+  if (attestations && !trustRing) {
+    throw Object.assign(new Error('Input "attestations" requires input "trust-ring" (operator Approver Trust Ring).'), { exitCode: EXIT_CLI_ERROR });
+  }
 
   const checked = [['directory', directory], ['output-dir', outputDir], ['environment', environment], ['project-name', projectName], ['commit', commit], ['signing-key', signingKey],
-    ['lighthouse', lighthouse], ['crux', crux], ['site-url', siteUrl], ['report-max-age-hours', reportMaxAge], ...sarifList.map(v => ['sarif', v])];
+    ['lighthouse', lighthouse], ['crux', crux], ['site-url', siteUrl], ['report-max-age-hours', reportMaxAge],
+    ['attestations', attestations], ['trust-ring', trustRing], ...sarifList.map(v => ['sarif', v])];
   for (const [name, value] of checked) {
     if (/[\r\n\0]/.test(value)) throw Object.assign(new Error(`Input "${name}" contains control characters.`), { exitCode: EXIT_CLI_ERROR });
     if (value.startsWith('-')) throw Object.assign(new Error(`Input "${name}" may not start with "-".`), { exitCode: EXIT_CLI_ERROR });
@@ -103,6 +110,8 @@ function buildScanArgs(env = process.env) {
   for (const v of sarifList) argv.push('--sarif', v);
   if (siteUrl) argv.push('--site-url', siteUrl);
   if (reportMaxAge) argv.push('--report-max-age-hours', reportMaxAge);
+  if (trustRing) argv.push('--trust-ring', trustRing);
+  if (attestations) argv.push('--attestations', attestations);
   return { argv, level };
 }
 

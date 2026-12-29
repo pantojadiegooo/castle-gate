@@ -12,12 +12,17 @@
  *    ignored_directories, choose output_directory (ledger/certificate location), disable
  *    probes, change file-size limits or relax anything. Disallowed keys are dropped and reported.
  * 4. A malformed auto-discovered config is a hard error (never silently replaced by defaults).
+ * 5. required_routes (pages the rendered build must contain) is set by the operator config. A
+ *    target-repository config may only ADD routes: its list is unioned with the operator list,
+ *    so it can never remove one. Invalid route entries are a hard error in the operator config;
+ *    from the target they are dropped and reported.
  */
 
 'use strict';
 
 const fs = require('fs');
 const path = require('path');
+const { validateRequiredRoutes, unionRoutes } = require('../analyzers/rendered-pages');
 
 const VALID_LEVELS = ['C1', 'C2', 'C3', 'C4', 'C5', 'C6'];
 
@@ -147,6 +152,16 @@ function sanitizeTargetConfig(loaded, targetDir, sourceLabel) {
         }
         break;
       }
+      case 'required_routes': {
+        // Tighten-only: routes are unioned with the operator baseline, never replace it.
+        try {
+          const list = validateRequiredRoutes(value, 'required_routes');
+          if (list.length > 0) accepted[key] = list;
+        } catch (err) {
+          drop(key, err.message);
+        }
+        break;
+      }
       case 'generate_html_report':
       case 'generate_json_artifacts':
         if (value === true) accepted[key] = true;
@@ -174,6 +189,34 @@ function sanitizeTargetConfig(loaded, targetDir, sourceLabel) {
  * @param {string} [explicitConfigPath] Optional explicit (operator-supplied) JSON config path
  * @returns {Object} Merged configuration object (with `_config_source` metadata)
  */
+/**
+ * With an operator --config, the target-repository config is not used for anything except routes
+ * it ADDS to required_routes (tighten-only). Anything unreadable here is ignored with a warning:
+ * the operator list already stands on its own and the target can only ever add to it.
+ */
+function readTargetAddedRoutes(targetDir, warnings) {
+  const root = path.resolve(targetDir);
+  for (const candidate of AUTO_DISCOVERY_CANDIDATES) {
+    const fullPath = path.join(root, candidate);
+    let stat;
+    try { stat = fs.lstatSync(fullPath); } catch (e) { continue; }
+    if (!stat.isFile()) { warnings.push(`${candidate} in the scanned target is not a regular file; its required_routes were ignored.`); return []; }
+    let loaded;
+    try { loaded = parseJsonConfig(fullPath, `${candidate} in scanned target`); } catch (err) {
+      warnings.push(`${err.message}; required_routes from the scanned target were ignored (the operator --config applies).`);
+      return [];
+    }
+    if (loaded.required_routes === undefined) return [];
+    try {
+      return validateRequiredRoutes(loaded.required_routes, `required_routes in ${candidate}`);
+    } catch (err) {
+      warnings.push(`Ignored "required_routes" from ${candidate} in scanned target: ${err.message}`);
+      return [];
+    }
+  }
+  return [];
+}
+
 function loadCastleGateConfig(targetDir, explicitConfigPath = null) {
   const defaults = cloneDefaults();
 
@@ -193,6 +236,14 @@ function loadCastleGateConfig(targetDir, explicitConfigPath = null) {
     if (loadedConfig.ignored_directories !== undefined && !Array.isArray(loadedConfig.ignored_directories)) {
       throw new Error(`"ignored_directories" in ${explicitConfigPath} must be an array.`);
     }
+    let operatorRoutes;
+    if (loadedConfig.required_routes !== undefined) {
+      operatorRoutes = validateRequiredRoutes(loadedConfig.required_routes, `"required_routes" in ${explicitConfigPath}`);
+    }
+    // The scanned target may only ADD required routes on top of the operator list.
+    const explicitWarnings = [];
+    const targetRoutes = readTargetAddedRoutes(targetDir, explicitWarnings);
+    const requiredRoutes = (operatorRoutes || targetRoutes.length) ? unionRoutes(operatorRoutes || [], targetRoutes) : undefined;
 
     return {
       ...defaults,
@@ -205,7 +256,8 @@ function loadCastleGateConfig(targetDir, explicitConfigPath = null) {
         ...defaults.ignored_directories,
         ...(loadedConfig.ignored_directories || [])
       ])),
-      _config_source: { type: 'explicit', trusted: true, path: resolvedPath, dropped_keys: [], warnings: [] }
+      required_routes: requiredRoutes,
+      _config_source: { type: 'explicit', trusted: true, path: resolvedPath, dropped_keys: [], warnings: explicitWarnings }
     };
   }
 

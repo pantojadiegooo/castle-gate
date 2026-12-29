@@ -13,6 +13,7 @@
  *   keygen         Generates an Ed25519 asymmetric key pair.
  *   key-backup     Encrypts and backs up an Ed25519 private key using AES-256-GCM.
  *   key-restore    Restores an Ed25519 private key from an encrypted backup envelope.
+ *   attest         Signs a manual-review attestation for a manual-eligible CQS control.
  *   version        Displays engine and frozen specification metadata.
  *   help           Displays usage and command syntax.
  *
@@ -40,6 +41,7 @@ const { loadCastleGateConfig } = require('../config/config-loader');
 const { verifyCommitAgainstHead } = require('../evidence/git-resolver');
 const { resolveApproverTrustRing } = require('../policy/approver-trust-ring');
 const { loadOperatorReports, applyIngestedEvidence, IngestionError, DEFAULT_REPORT_MAX_AGE_HOURS } = require('../evidence/ingestion');
+const manualAttestation = require('../policy/manual-attestation');
 
 const EXIT_PASSED = 0;
 const EXIT_BLOCKED = 1;
@@ -66,6 +68,7 @@ Commands:
   keygen                 Generate a new Ed25519 signing keypair
   key-backup             Encrypt and backup an Ed25519 private key using AES-256-GCM
   key-restore            Restore an Ed25519 private key from an encrypted backup
+  attest                 Sign a manual-review attestation (reviewer key) for a manual-eligible control
   version                Print version and CQS specification metadata
   help                   Print this message
 
@@ -81,7 +84,10 @@ Options:
   --commit <sha>             Git commit SHA for immutable binding. scan: must equal HEAD when --dir is in
                              a git repository (full 40/64-hex SHA); outside git it is recorded as unverified
                              and can never pass at ${COMMIT_VERIFICATION_REQUIRED_FROM}+.
-  --config <path>            Operator JSON configuration file (.castlegaterc.json); trusted
+  --config <path>            Operator JSON configuration file (.castlegaterc.json); trusted. Its
+                             required_routes lists pages the rendered build must contain (a target
+                             .castlegaterc.json may only add routes); without it the set is derived
+                             from the site (index + static src/pages).
   --cert, -c <path>          Path to release certificate for verification
   --artifact, -a <path>      Path to artifact for verification
   --type <kind>              verify: release-certificate (default) | evidence | runtime-snapshot | attestation
@@ -96,6 +102,8 @@ Options:
   --policy-hash <sha256>     verify: expected canonical policy hash
   --waivers <path>           Waiver JSON (scan); honored only with --trust-ring
   --trust-ring <path>        Operator Approver Trust Ring JSON (never read from the scanned repository)
+  --attestations <path>      scan: signed manual-review attestations JSON (operator file; requires
+                             --trust-ring). Only manual-eligible controls; never overrides a sensor FAIL.
   --policy <path>            evaluate: tighten-only JSON policy override
   --passphrase <phrase>      Passphrase for key backup / recovery
   --out <path>               Output file path for backup or artifacts
@@ -148,6 +156,13 @@ in the scanned repository; each report's SHA-256 is bound into the signed eviden
                              (verify: the single SARIF report bound to the certificate.)
   --site-url <https url>     Audited site; every Lighthouse/CrUX report must be for this host.
   --report-max-age-hours <n> Maximum report age from fetchTime (default ${DEFAULT_REPORT_MAX_AGE_HOURS}); stale => UNEXECUTED
+
+Manual Review Attestations (attest):
+  castle-gate attest --control <id> --result PASS|FAIL|N/A --method "<how it was reviewed>"
+                     --project <name> --key <reviewer-private.pem> --expires-days <1..90> --output <file>
+                     (--commit <40-hex sha> | --site-url <https url> (--dir <built site> | --content-digest sha256:<hex>))
+                     [--na-reason "<why>"  (required with N/A)]
+  The output file is a JSON array; an existing attestations file is appended to.
 `;
 
 function printUsage(stream = process.stdout) {
@@ -160,7 +175,7 @@ function printUsage(stream = process.stdout) {
 
 const COMMANDS = new Set([
   'help', 'version', 'keygen', 'key-backup', 'backup-key', 'key-restore', 'restore-key',
-  'verify-cert', 'verify', 'reevaluate', 'verify-runtime', 'runtime-verify', 'scan', 'evaluate'
+  'verify-cert', 'verify', 'reevaluate', 'verify-runtime', 'runtime-verify', 'scan', 'evaluate', 'attest'
 ]);
 
 /** flag -> { key, kind } ; kind: bool | string | list (repeatable string) | float | int | level */
@@ -189,8 +204,15 @@ const FLAG_SPECS = (() => {
   def(['--revocations', '--revocation-manifest'], 'revocationsPath', 'string');
   def(['--revocation-key'], 'revocationKeyPath', 'string');
   def(['--passphrase'], 'passphrase', 'string');
-  def(['--out'], 'outPath', 'string');
+  def(['--out', '--output'], 'outPath', 'string');
   def(['--waivers'], 'waiversPath', 'string');
+  def(['--attestations'], 'attestationsPath', 'string');
+  def(['--control'], 'attestControl', 'string');
+  def(['--result'], 'attestResult', 'string');
+  def(['--method'], 'attestMethod', 'string');
+  def(['--na-reason'], 'attestNaReason', 'string');
+  def(['--content-digest'], 'attestContentDigest', 'string');
+  def(['--expires-days'], 'attestExpiresDays', 'int', [1, 90]);
   def(['--sarif'], 'sarifPaths', 'list');
   def(['--lighthouse'], 'lighthousePaths', 'list');
   def(['--crux'], 'cruxPath', 'string');
@@ -1079,6 +1101,21 @@ async function cmdScan(args, hooks) {
     console.error(`[WAIVERS] ${waivers.length} waiver(s) supplied without --trust-ring: every waiver will be rejected.`);
   }
 
+  // Signed manual-review attestations: operator file only, never discovered in the target.
+  let attestations = null;
+  let attestationPolicy = null;
+  if (args.attestationsPath) {
+    if (!trustRing) return cliError('--attestations requires --trust-ring <operator approver trust ring>; manual attestations are never honored without one.');
+    try {
+      attestationPolicy = manualAttestation.loadManualAttestationPolicy();
+      attestations = manualAttestation.loadManualAttestationsFile(args.attestationsPath, { targetDir });
+    } catch (err) {
+      return cliError(`Manual attestations rejected: ${err.message}`);
+    }
+    console.error(`[ATTEST] --attestations ${attestations.binding.path} sha256=${attestations.binding.sha256} (${attestations.binding.attestation_count} attestation(s))`);
+    if (attestations.binding.inside_scanned_target) console.error(`[ATTEST WARNING] ${attestations.binding.path} lives inside the scanned target; only signatures from the operator trust ring are honored.`);
+  }
+
   // Commit binding: must be the scanned HEAD when the directory is in a git repository.
   let commitCheck = null;
   if (args.commit) {
@@ -1148,7 +1185,8 @@ async function cmdScan(args, hooks) {
   // Execute Castle Native Probes
   const scanResult = gate.runNativeScan(targetDir, {
     ignoredDirs: config.ignored_directories,
-    maxFileSizeBytes: config.max_file_size_bytes
+    maxFileSizeBytes: config.max_file_size_bytes,
+    requiredRoutes: config.required_routes
   });
   if (!scanResult || typeof scanResult !== 'object') throw new Error('Native scan returned no result.');
   if (!scanResult.gate_evidence || typeof scanResult.gate_evidence !== 'object') scanResult.gate_evidence = {};
@@ -1218,6 +1256,24 @@ async function cmdScan(args, hooks) {
 
   // Map ingested reports and the dependency audit to CQS controls (bound into gate_evidence).
   applyIngestedEvidence(scanResult, ingestion, { gateLevel: level, dependencyAudit: dependency.audit, targetDir });
+
+  // Manual attestations merge AFTER every automated source so a sensor FAIL always stands.
+  if (attestations) {
+    const renderedDir = process.env.CASTLE_RENDERED_DIR;
+    const summary = manualAttestation.applyManualAttestations(scanResult, attestations, {
+      trustRing,
+      policy: attestationPolicy,
+      projectName,
+      commitSha: args.commit,
+      siteUrl: args.siteUrl,
+      renderedDir: renderedDir && path.isAbsolute(renderedDir) ? renderedDir : null
+    });
+    for (const h of summary.honored) {
+      console.error(`[ATTEST] ${h.attestation_id} ${h.control_id} ${h.result} by ${h.reviewer_key_id} (${h.reviewer.role})${h.applied ? '' : ` NOT APPLIED (${h.reason})`}`);
+    }
+    for (const r of summary.rejected) console.error(`[ATTEST REJECTED] ${r.attestation_id || '(no id)'} ${r.control_id || '(no control)'}: ${r.reason}`);
+    for (const c of summary.conflicts) console.error(`[ATTEST CONFLICT] ${c.control_id}: ${c.kind}`);
+  }
 
   const supplyChainEvidence = {
     dependency_audit: dependency.audit,
@@ -1426,6 +1482,82 @@ async function cmdScan(args, hooks) {
   return exitCode;
 }
 
+/**
+ * `castle-gate attest`: signs one manual-review attestation with the reviewer's Ed25519 key.
+ * Strict: every required flag must be present, flags that make no sense here are errors.
+ */
+function cmdAttest(args) {
+  const missing = [];
+  if (!args.attestControl) missing.push('--control');
+  if (!args.attestResult) missing.push('--result');
+  if (!args.attestMethod) missing.push('--method');
+  if (!args.project) missing.push('--project');
+  if (!args.keyPath) missing.push('--key');
+  if (args.attestExpiresDays === null) missing.push('--expires-days');
+  if (!args.outPath) missing.push('--output');
+  if (missing.length) return cliError(`attest requires ${missing.join(', ')}.`);
+  if (args.commit && (args.siteUrl || args.scanDir || args.attestContentDigest)) {
+    return cliError('attest scope is either --commit or --site-url with --dir/--content-digest, not both.');
+  }
+  if (!args.commit && !args.siteUrl) return cliError('attest requires a scope: --commit <40-hex sha> or --site-url <https url>.');
+  if (args.siteUrl && !!args.scanDir === !!args.attestContentDigest) {
+    return cliError('a site-scoped attestation needs exactly one of --dir <built site> or --content-digest sha256:<hex>.');
+  }
+  const unrelated = [['--level', args.level], ['--trust-ring', args.trustRingPath], ['--waivers', args.waiversPath], ['--config', args.configPath],
+    ['--sign', args.sign], ['--output-dir', args.outputDir], ['--env', args.env], ['--pubkey', args.pubkeyPath]];
+  for (const [flag, used] of unrelated) if (used) return cliError(`${flag} is not valid for "attest".`);
+  const result = args.attestResult.trim().toUpperCase();
+  if (!['PASS', 'FAIL', 'N/A'].includes(result)) return cliError(`--result must be PASS, FAIL or N/A (got "${args.attestResult}").`);
+
+  if (!isRegularFile(args.keyPath)) return cliError(`Reviewer key not found: ${args.keyPath}`);
+  let key;
+  try { key = loadKey(args.keyPath); } catch (e) { return cliError(`Failed to load reviewer key: ${e.message}`); }
+  if (key.type !== 'private') return cliError('attest --key must be the reviewer\'s Ed25519 PRIVATE key.');
+
+  let contentDigest = args.attestContentDigest || undefined;
+  if (args.siteUrl && args.scanDir) {
+    try { contentDigest = manualAttestation.computeSiteContentDigest(path.resolve(args.scanDir)); } catch (e) { return cliError(`Cannot digest --dir ${args.scanDir}: ${e.message}`); }
+  }
+
+  let existing = [];
+  const outPath = path.resolve(args.outPath);
+  if (fs.existsSync(outPath)) {
+    let st;
+    try { st = fs.lstatSync(outPath); } catch (e) { return cliError(`Cannot stat --output ${args.outPath}: ${e.message}`); }
+    if (!st.isFile()) return cliError(`--output ${args.outPath} is not a regular file.`);
+    try { existing = JSON.parse(fs.readFileSync(outPath, 'utf8')); } catch (e) { return cliError(`--output ${args.outPath} exists but is not valid JSON: ${e.message}`); }
+    if (!Array.isArray(existing)) return cliError(`--output ${args.outPath} exists but is not a JSON array of attestations.`);
+  }
+
+  let attestation;
+  try {
+    attestation = manualAttestation.createManualAttestation({
+      controlId: args.attestControl.trim(),
+      result,
+      method: args.attestMethod,
+      naReason: args.attestNaReason === null ? undefined : args.attestNaReason,
+      project: args.project,
+      commit: args.commit || undefined,
+      siteUrl: args.siteUrl || undefined,
+      contentDigest,
+      expiresDays: args.attestExpiresDays,
+      privateKeyPem: key.privateKeyPem
+    });
+  } catch (e) {
+    return cliError(`attest: ${e.message}`);
+  }
+
+  const dir = path.dirname(outPath);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${outPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(existing.concat([attestation]), null, 2) + '\n', { encoding: 'utf8', mode: 0o644 });
+  fs.renameSync(tmpPath, outPath);
+  console.error(`[ATTEST] Signed ${attestation.attestation_id} (${attestation.control_id} ${attestation.result}) with ${attestation.reviewer.key_id}; expires ${attestation.expires_at}.`);
+  console.error(`[ATTEST] Written to ${outPath} (${existing.length + 1} attestation(s)). The key must be registered in the operator trust ring with a role that covers ${attestation.control_id}.`);
+  if (args.jsonOutput) process.stdout.write(JSON.stringify(attestation) + '\n');
+  return EXIT_PASSED;
+}
+
 function cmdEvaluate(args) {
   const evidenceFile = args.evidencePath || args.artifactPath;
   if (!evidenceFile || !isRegularFile(evidenceFile)) return cliError('Missing or invalid evidence file path (--evidence <path>).');
@@ -1515,12 +1647,21 @@ async function runCli(rawArgs, hooks = {}) {
   }
 
   if (args.command !== 'scan' && args.command !== 'help' && args.command !== 'version') {
-    const scanOnly = [['--lighthouse', args.lighthousePaths.length > 0], ['--crux', args.cruxPath], ['--site-url', args.siteUrl], ['--report-max-age-hours', args.reportMaxAgeHours !== null]];
+    const scanOnly = [['--lighthouse', args.lighthousePaths.length > 0], ['--crux', args.cruxPath], ['--site-url', args.siteUrl && args.command !== 'attest'],
+      ['--report-max-age-hours', args.reportMaxAgeHours !== null], ['--attestations', args.attestationsPath]];
     for (const [flag, used] of scanOnly) {
       if (used) return cliError(`${flag} is only valid for "scan".`);
     }
     if (args.sarifPaths.length > 0 && args.command !== 'verify' && args.command !== 'verify-cert') {
       return cliError('--sarif is only valid for "scan" (ingestion) and "verify" (bound SARIF report).');
+    }
+  }
+
+  if (args.command !== 'attest' && args.command !== 'help' && args.command !== 'version') {
+    const attestOnly = [['--control', args.attestControl], ['--result', args.attestResult], ['--method', args.attestMethod],
+      ['--na-reason', args.attestNaReason], ['--content-digest', args.attestContentDigest], ['--expires-days', args.attestExpiresDays !== null]];
+    for (const [flag, used] of attestOnly) {
+      if (used) return cliError(`${flag} is only valid for "attest".`);
     }
   }
 
@@ -1550,6 +1691,8 @@ async function runCli(rawArgs, hooks = {}) {
       return cmdScan(args, hooks);
     case 'evaluate':
       return cmdEvaluate(args);
+    case 'attest':
+      return cmdAttest(args);
     default:
       printUsage(process.stderr);
       return cliError(`Unknown command: "${args.command}".`);

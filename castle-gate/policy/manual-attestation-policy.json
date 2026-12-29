@@ -1,0 +1,16 @@
+{
+  "schema": "castle-gate/manual-attestation-policy/v1",
+  "description": "Controls that cannot be measured soundly by an automated sensor and may be closed by a signed, time-boxed manual attestation from an authorized reviewer in the operator Approver Trust Ring. Any other control is rejected.",
+  "max_validity_days": 90,
+  "eligible_controls": [
+    "ACC-02.2",
+    "ACC-03.2",
+    "UX-01.2",
+    "UX-02.1",
+    "UX-02.2",
+    "SEC-03.1",
+    "SEC-03.2",
+    "REL-01.1",
+    "REL-01.2"
+  ]
+}

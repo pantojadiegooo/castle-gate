@@ -3,7 +3,7 @@
  * 
  * Performs deterministic accessibility and semantic markup inspection using Deque's axe-core:
  * - WCAG 2.1 AA Color Contrast Ratio Verification (ACC-03.1)
- * - ARIA Attribute & Role Validity (ACC-04.1)
+ * - ARIA Attribute & Role Validity (ACC-04.3; ACC-04.1 is image alt text in the CQS registry)
  * - Keyboard Focus & Tab Navigation Semantics (ACC-02.1)
  * - HTML5 Landmarks & Heading Structure (ACC-01.1, ACC-01.2)
  * - Image Alt Text (empty vs absent vs descriptive) (ACC-03.1)
@@ -161,11 +161,16 @@ class DomSemanticsProbe extends BaseAnalyzer {
 
     if (rendered !== undefined) {
       try {
-        totalHtmlFiles = require('./rendered-pages').inspectRenderedPages(targetDir, rendered, findings, this);
-      } catch {
-        const ids = ['ACC-01.1','ACC-01.2','ACC-02.1','ACC-03.1','ACC-04.1','UX-01.1','SEO-02.1'];
+        // Route set: operator --config required_routes (+ routes a target config may only add),
+        // otherwise derived from the site itself. Never a hard-coded list for one site.
+        totalHtmlFiles = require('./rendered-pages').inspectRenderedPages(targetDir, rendered, findings, this, {
+          requiredRoutes: options.requiredRoutes
+        });
+      } catch (err) {
+        const why = err && err.message ? String(err.message).slice(0, 200) : 'unknown error';
+        const ids = ['ACC-01.1','ACC-01.2','ACC-02.1','ACC-03.1','ACC-04.3','UX-01.1','SEO-02.1'];
         const controls = Object.fromEntries(ids.map(id => [id, {
-          status:'FAIL', details:'Rendered page set is incomplete, invalid or unreadable.', findings:[]
+          status:'FAIL', details:`Rendered page set is incomplete, invalid or unreadable (${why}).`, findings:[]
         }]));
         return {scanned_files_count:0, controls, gate_evidence:{}, findings};
       }
@@ -325,7 +330,7 @@ class DomSemanticsProbe extends BaseAnalyzer {
       controls['ACC-01.2'] = { status: 'N/A', details: 'No HTML documents found in repository.', findings: [] };
       controls['ACC-02.1'] = { status: 'N/A', details: 'No HTML documents found in repository.', findings: [] };
       controls['ACC-03.1'] = { status: 'N/A', details: 'No HTML documents found in repository.', findings: [] };
-      controls['ACC-04.1'] = { status: 'N/A', details: 'No HTML documents found in repository.', findings: [] };
+      controls['ACC-04.3'] = { status: 'N/A', details: 'No HTML documents found in repository.', findings: [] };
       controls['UX-01.1'] = { status: 'N/A', details: 'No HTML documents found in repository.', findings: [] };
       controls['SEO-02.1'] = { status: 'N/A', details: 'No HTML documents found in repository.', findings: [] };
     } else {
@@ -362,11 +367,11 @@ class DomSemanticsProbe extends BaseAnalyzer {
         };
       }
 
-      // ACC-04.1: ARIA Semantics & Validity
+      // ACC-04.3: ARIA Attributes & Roles (registry: ACC-04.1 is image alt text, ACC-04.3 is ARIA)
       if (findings.aria_violations.length === 0) {
-        controls['ACC-04.1'] = { status: 'PASS', details: 'All ARIA attributes and roles are valid.', findings: [] };
+        controls['ACC-04.3'] = { status: 'PASS', details: 'All ARIA attributes and roles are valid.', findings: [] };
       } else {
-        controls['ACC-04.1'] = { status: 'FAIL', details: `${findings.aria_violations.length} invalid ARIA attribute(s) detected.`, findings: findings.aria_violations };
+        controls['ACC-04.3'] = { status: 'FAIL', details: `${findings.aria_violations.length} invalid ARIA attribute(s) detected.`, findings: findings.aria_violations };
       }
 
       // UX-01.1: Responsive Viewport Meta
