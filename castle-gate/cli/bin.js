@@ -587,6 +587,29 @@ async function runDependencyAudit(targetDir, { offline, kevAdapter, epssAdapter 
     return result('INCONCLUSIVE', `${lockName} has no recognizable "packages"/"dependencies" structure.`, 'OSV.dev');
   }
 
+  // The lockfile must cover every dependency the manifest declares; an out-of-sync lockfile would
+  // let undeclared (and unaudited) versions be installed at build time.
+  const manifestPath = path.join(targetDir, 'package.json');
+  const mst = lstatOrNull(manifestPath);
+  if (mst) {
+    if (!mst.isFile()) return result('INCONCLUSIVE', 'package.json is not a regular file (symlinks are not followed).', 'OSV.dev');
+    let manifest;
+    try { manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')); } catch (err) {
+      return result('INCONCLUSIVE', `package.json is malformed: ${err.message}`, 'OSV.dev');
+    }
+    const declared = new Set();
+    for (const field of ['dependencies', 'devDependencies', 'optionalDependencies']) {
+      const deps = manifest && manifest[field];
+      if (deps && typeof deps === 'object') for (const name of Object.keys(deps)) declared.add(name);
+    }
+    const locked = (name) => (lock.packages && Object.prototype.hasOwnProperty.call(lock.packages, `node_modules/${name}`)) ||
+      (lock.dependencies && Object.prototype.hasOwnProperty.call(lock.dependencies, name));
+    const missing = [...declared].filter(name => !locked(name)).sort();
+    if (missing.length > 0) {
+      return result('INCONCLUSIVE', `${lockName} is out of sync with package.json: ${missing.length} declared dependenc${missing.length === 1 ? 'y is' : 'ies are'} not locked (${missing.slice(0, 10).join(', ')}${missing.length > 10 ? ', …' : ''}).`, 'OSV.dev');
+    }
+  }
+
   const osvAdapter = new gate.OsvAdapter();
   const queries = osvAdapter.extractLockfileQueries(lockPath);
   if (queries.length === 0) {
