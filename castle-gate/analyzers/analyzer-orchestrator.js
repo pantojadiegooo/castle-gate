@@ -17,6 +17,7 @@ const { DomSemanticsProbe } = require('./dom-semantics-probe');
 const { MaintainabilityProbe } = require('./maintainability-probe');
 const { AstProbe } = require('./ast-probe');
 const { GitHistoryProbe } = require('./git-history-probe');
+const { SecretsProbe } = require('./secrets-probe');
 const { CastleDuplicationProbe } = require('./duplication-probe');
 const { DeployConfigProbe } = require('./deploy-config-probe');
 const { RenderedSiteProbe } = require('./rendered-site-probe');
@@ -29,6 +30,7 @@ class AnalyzerOrchestrator {
       new MaintainabilityProbe(),
       new AstProbe(),
       new GitHistoryProbe(),
+      new SecretsProbe(),
       new RenderedSiteProbe(),
       new CastleDuplicationProbe(),
       new DeployConfigProbe()

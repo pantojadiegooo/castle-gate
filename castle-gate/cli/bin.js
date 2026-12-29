@@ -43,6 +43,7 @@ const { resolveApproverTrustRing } = require('../policy/approver-trust-ring');
 const { loadOperatorReports, applyIngestedEvidence, IngestionError, DEFAULT_REPORT_MAX_AGE_HOURS } = require('../evidence/ingestion');
 const { prepareLiveOptions, runLiveSiteProbe, applyLiveEvidence, liveBinding, LiveConfigError } = require('../evidence/live/live-site-probe');
 const manualAttestation = require('../policy/manual-attestation');
+const { loadOperatorAllowlist } = require('../secrets');
 
 const EXIT_PASSED = 0;
 const EXIT_BLOCKED = 1;
@@ -158,6 +159,15 @@ in the scanned repository; each report's SHA-256 is bound into the signed eviden
   --site-url <https url>     Audited site; every Lighthouse/CrUX report must be for this host.
   --report-max-age-hours <n> Maximum report age from fetchTime (default ${DEFAULT_REPORT_MAX_AGE_HOURS}); stale => UNEXECUTED
 
+Native secrets scan (scan; always on — working tree + every reachable commit, reflog included):
+  --secrets-allowlist <json> Operator-only fingerprint allowlist (never read from the scanned repository; a file
+                             inside --dir is rejected). {"entries":[{"fingerprint":"<sha256>","reason":"rotated",
+                             "rule":"<optional>","path":"<optional>","expires":"<optional ISO date>"}]}
+  --secrets-max-commits <n>  History cap (default 10000 commits). Capped or shallow history at C4+ is UNEXECUTED
+                             unless --secrets-min-history-depth first-parent commits were scanned.
+  --secrets-min-history-depth <n>  Required depth for partial history at C4+ (default 100; the central bridge
+                             fetches --depth=101).
+
 Live-site evidence (scan; opt-in, never enabled by default or by repository config):
   --live                     Observe the deployed --site-url: TLS (SEC-01.1), HTTP->HTTPS (SEC-01.2), security
                              headers (SEC-02.x, SEC-05.3), caching (PER-05.1), compression (PER-04.3), HTTP/2
@@ -229,6 +239,9 @@ const FLAG_SPECS = (() => {
   def(['--crux'], 'cruxPath', 'string');
   def(['--site-url'], 'siteUrl', 'string');
   def(['--report-max-age-hours'], 'reportMaxAgeHours', 'float', [1, 8760]);
+  def(['--secrets-allowlist'], 'secretsAllowlistPath', 'string');
+  def(['--secrets-max-commits'], 'secretsMaxCommits', 'int', [1, 10000000]);
+  def(['--secrets-min-history-depth'], 'secretsMinHistoryDepth', 'int', [1, 1000000]);
   def(['--live'], 'live', 'bool');
   def(['--live-path'], 'livePaths', 'list');
   def(['--live-ca'], 'liveCaPath', 'string');
@@ -1203,11 +1216,22 @@ async function cmdScan(args, hooks) {
 
   const policyOverride = buildPolicyOverrideFromFlags(args, config);
 
+  // Operator-only secrets allowlist (fingerprints); never discovered in the scanned target.
+  let secretsAllowlist = null;
+  if (args.secretsAllowlistPath) {
+    try { secretsAllowlist = loadOperatorAllowlist(args.secretsAllowlistPath, { targetDir }); } catch (e) { return cliError(`Secrets allowlist rejected: ${e.message}`); }
+    console.error(`[SECRETS] --secrets-allowlist ${secretsAllowlist.path} sha256=${secretsAllowlist.sha256} (${secretsAllowlist.entries.length} fingerprint(s), ${secretsAllowlist.expired} expired)`);
+  }
+
   // Execute Castle Native Probes
   const scanResult = gate.runNativeScan(targetDir, {
     ignoredDirs: config.ignored_directories,
     maxFileSizeBytes: config.max_file_size_bytes,
-    requiredRoutes: config.required_routes
+    requiredRoutes: config.required_routes,
+    gateLevel: level,
+    secretsAllowlist,
+    secretsMaxCommits: args.secretsMaxCommits || undefined,
+    secretsMinHistoryDepth: args.secretsMinHistoryDepth || undefined
   });
   if (!scanResult || typeof scanResult !== 'object') throw new Error('Native scan returned no result.');
   if (!scanResult.gate_evidence || typeof scanResult.gate_evidence !== 'object') scanResult.gate_evidence = {};
@@ -1680,7 +1704,9 @@ async function runCli(rawArgs, hooks = {}) {
   if (args.command !== 'scan' && args.command !== 'help' && args.command !== 'version') {
     const scanOnly = [['--lighthouse', args.lighthousePaths.length > 0], ['--crux', args.cruxPath], ['--site-url', args.siteUrl && args.command !== 'attest'],
       ['--report-max-age-hours', args.reportMaxAgeHours !== null], ['--attestations', args.attestationsPath],
-      ['--live', args.live], ['--live-path', args.livePaths.length > 0], ['--live-ca', args.liveCaPath]];
+      ['--live', args.live], ['--live-path', args.livePaths.length > 0], ['--live-ca', args.liveCaPath],
+      ['--secrets-allowlist', args.secretsAllowlistPath], ['--secrets-max-commits', args.secretsMaxCommits !== null],
+      ['--secrets-min-history-depth', args.secretsMinHistoryDepth !== null]];
     for (const [flag, used] of scanOnly) {
       if (used) return cliError(`${flag} is only valid for "scan".`);
     }

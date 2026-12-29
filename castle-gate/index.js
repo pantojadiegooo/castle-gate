@@ -333,6 +333,11 @@ function executeCastleGate(params) {
 
     exportAuditTrailToFile(auditRecord, output_dir);
     exportSarifToFile(sarifReport, output_dir, 'sarif.json');
+    const secretsFindings = detailed_findings && detailed_findings.CastleSecretsProbe;
+    if (secretsFindings && Array.isArray(secretsFindings.secrets)) {
+      const { buildSecretsSarif } = require('./secrets');
+      exportSarifToFile(buildSecretsSarif({ findings: secretsFindings.secrets, engine: gate_evidence && gate_evidence.secrets_scan && gate_evidence.secrets_scan.engine }), output_dir, 'secrets.sarif.json');
+    }
     exportSbomToFile(cycloneDxSbom, output_dir, 'sbom-cyclonedx.json');
 
     if (complianceHtml) {

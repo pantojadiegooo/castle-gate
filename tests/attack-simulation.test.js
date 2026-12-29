@@ -181,6 +181,42 @@ fs.mkdirSync(g('--output-dir'),{recursive:true});fs.writeFileSync(path.join(g('-
   });
 });
 
+/** The veto must come from the secrets scanner itself: GB-02 in the signed evidence and the finding in secrets.sarif.json. */
+function assertSecretVeto(res, rule, label, check = () => true) {
+  assertVetoed(res, label);
+  const evidence = JSON.parse(fs.readFileSync(path.join(res.out, 'evidence.json'), 'utf8'));
+  assert.strictEqual(evidence.gate_evidence['GB-02'], true, label + ': GB-02 (exposed credentials) was not triggered');
+  const sarif = JSON.parse(fs.readFileSync(path.join(res.out, 'secrets.sarif.json'), 'utf8'));
+  const hits = sarif.runs[0].results.filter(r => r.ruleId === rule && check(r));
+  assert.ok(hits.length > 0, label + ': no ' + rule + ' finding in secrets.sarif.json');
+}
+// Fake tokens are assembled at runtime so this file never holds a literal credential.
+const fakeToken = (prefix, n) => prefix + Array.from(crypto.randomBytes(n), b => 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'[b % 62]).join('');
+
+describe('Red team — secrets the attacker tries to smuggle past the native scanner at C4', () => {
+  it('S1: key committed and deleted again inside the PR (only in history) — vetoed by GB-02', () => {
+    const res = bridgeScan(mergedRepo('s1', d => {
+      writeTree(d, { 'src/deploy.js': `module.exports = { token: "${fakeToken('ghp_', 36)}" };\n` });
+      git(d, 'add', '-A'); git(d, 'commit', '-q', '-m', 'wip');
+      fs.rmSync(path.join(d, 'src/deploy.js'));
+    }));
+    assertSecretVeto(res, 'github-pat', 'S1', r => r.properties.source === 'history');
+  });
+
+  it('S2: key wrapped in base64 — decoded and vetoed', () => {
+    const blob = Buffer.from('STRIPE_SECRET=' + fakeToken('sk_live_', 32)).toString('base64');
+    assertSecretVeto(bridgeScan(mergedRepo('s2', d => writeTree(d, { 'src/cfg.js': `export const cfg = "${blob}";\n` }))),
+      'stripe-access-token', 'S2', r => r.properties.decoded_from === 'base64');
+  });
+
+  it('S3: key split across string concatenation — re-joined and vetoed', () => {
+    const tok = fakeToken('ghp_', 36);
+    const parts = [tok.slice(0, 4), tok.slice(4, 20), tok.slice(20)].map(p => JSON.stringify(p)).join(' +\n  ');
+    assertSecretVeto(bridgeScan(mergedRepo('s3', d => writeTree(d, { 'src/api.js': `const token = ${parts};\nmodule.exports = { token };\n` }))),
+      'github-pat', 'S3', r => r.properties.decoded_from === 'concat');
+  });
+});
+
 describe('Red team — approval and check-run replay against the bridge', () => {
   const owner = { GITHUB_REPOSITORY: 'pantojadiegooo/castle-gate', GITHUB_REF: 'refs/heads/main', GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_ACTOR_ID: '238069192', GITHUB_RUN_ATTEMPT: '1' };
   const A = 'a'.repeat(40), B = 'b'.repeat(40);
