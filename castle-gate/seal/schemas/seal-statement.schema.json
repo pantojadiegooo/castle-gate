@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://grupocastillo.lat/castle-gate/schemas/seal-statement/v1",
+  "title": "Castle Gate seal statement (DSSE payload)",
+  "description": "Served at <authority>/v1/<host>.json as a DSSE envelope {payloadType:'application/vnd.castle-gate.seal-statement+json', payload: base64(RFC 8785 JSON), signatures:[{keyid, sig}]}. The Ed25519 signature covers PAE(payloadType, payload).",
+  "type": "object",
+  "required": ["_type", "site", "status", "reasons", "gate", "monitoring", "issued_at", "expires_at", "sequence", "authority", "transparency"],
+  "properties": {
+    "_type": { "const": "https://grupocastillo.lat/castle-gate/seal-statement/v1" },
+    "site": { "type": "object", "required": ["origin", "host"], "properties": { "origin": { "type": "string" }, "host": { "type": "string" } } },
+    "status": { "enum": ["PROTECTED", "ATTENTION", "SUSPENDED"] },
+    "reasons": { "type": "array", "items": { "type": "string" } },
+    "gate": {
+      "type": ["object", "null"],
+      "properties": {
+        "level": { "type": "string", "pattern": "^C[1-6]$" },
+        "decision": { "const": "PASSED" },
+        "certificate_id": { "type": "string" },
+        "certificate_digest": { "type": "string" },
+        "commit": { "type": "string" },
+        "certificate_expires_at": { "type": ["string", "null"] }
+      }
+    },
+    "monitoring": {
+      "type": ["object", "null"],
+      "properties": {
+        "observation_hash": { "type": "string" },
+        "observed_at": { "type": "string" },
+        "open_alerts": { "type": "object", "properties": { "critical": { "type": "integer" }, "high": { "type": "integer" }, "medium": { "type": "integer" }, "low": { "type": "integer" } } }
+      }
+    },
+    "issued_at": { "type": "string", "format": "date-time" },
+    "expires_at": { "type": "string", "format": "date-time", "description": "At most 48 h after issued_at." },
+    "sequence": { "type": "integer", "minimum": 1, "description": "Strictly increasing per origin." },
+    "authority": { "type": "object", "required": ["name", "key_id"], "properties": { "name": { "type": "string" }, "key_id": { "type": "string" }, "verification_url": { "type": ["string", "null"] } } },
+    "transparency": { "type": "object", "required": ["log_id", "index", "previous_entry_hash"], "properties": { "log_id": { "type": "string" }, "index": { "type": "integer" }, "previous_entry_hash": { "type": "string" } } }
+  }
+}

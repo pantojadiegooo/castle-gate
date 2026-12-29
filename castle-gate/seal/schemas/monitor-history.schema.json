@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://grupocastillo.lat/castle-gate/schemas/monitor-history/v1",
+  "title": "Castle Gate monitor history (input to the monthly report)",
+  "description": "Either ONE JSON file with this shape, or a DIRECTORY containing observations.jsonl, alerts.jsonl, vulnerabilities.jsonl and gate-decisions.jsonl (one record per line, same record shapes). Observations form a hash chain: hash = 'sha256:' + SHA-256(RFC 8785(record without 'hash')), prev_hash = previous record's hash (null for the first).",
+  "type": "object",
+  "required": ["schema", "site", "observations"],
+  "properties": {
+    "schema": { "const": "castle-gate/monitor-history/v1" },
+    "site": { "type": "string" },
+    "observations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["site", "observed_at", "hash"],
+        "properties": {
+          "site": { "type": "string" },
+          "observed_at": { "type": "string", "format": "date-time" },
+          "prev_hash": { "type": ["string", "null"] },
+          "hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+          "availability": { "type": "object", "properties": { "up": { "type": "boolean" }, "status_code": { "type": "integer" }, "response_ms": { "type": "number" } } },
+          "tls": { "type": ["object", "null"], "properties": { "valid_to": { "type": "string" }, "issuer": { "type": "string" } } },
+          "headers": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Security-relevant response headers, lower-case names." },
+          "integrity": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Resource -> digest (scripts, home page, etc.)." },
+          "title": { "type": "string" }
+        }
+      }
+    },
+    "alerts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "severity", "title", "opened_at"],
+        "properties": {
+          "id": { "type": "string" }, "severity": { "enum": ["critical", "high", "medium", "low"] },
+          "kind": { "type": "string" }, "title": { "type": "string" },
+          "opened_at": { "type": "string" }, "resolved_at": { "type": ["string", "null"] }, "resolution": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "vulnerabilities": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "severity", "found_at"],
+        "properties": {
+          "id": { "type": "string" }, "package": { "type": "string" }, "severity": { "enum": ["critical", "high", "medium", "low"] },
+          "title": { "type": "string" }, "found_at": { "type": "string" }, "fixed_at": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "gate_decisions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["decided_at", "gate_state"],
+        "properties": {
+          "decided_at": { "type": "string" }, "gate_state": { "type": "string" }, "gate_level": { "type": "string" },
+          "commit": { "type": "string" }, "summary": { "type": "string" }
+        }
+      }
+    }
+  }
+}
