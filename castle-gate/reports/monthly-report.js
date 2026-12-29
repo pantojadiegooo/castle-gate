@@ -18,6 +18,9 @@ const { verifyAssuranceArtifact } = require('../verifier/castle-verify');
 const { loadHistory, normalizeHistory, HistoryError } = require('./monitor-history');
 const { signEnvelope, verifyEnvelope } = require('../seal/envelope');
 const { verifySealStatement, reasonText } = require('../seal/statement');
+const { guardianSvg } = require('../brand/guardian');
+const { responseTimesFromState } = require('../monitor/slo');
+const monitorHistory = require('../monitor/history');
 const {
   REPORT_PAYLOAD_TYPE, normalizeOrigin, parseTime, escapeHtml, loadPublicKeyPem, isoTime, resolveNowMs, keyIdOf
 } = require('../seal/common');
@@ -246,12 +249,22 @@ function buildMonthlyReportData(opts) {
     };
   }
 
+  // Response time (detection -> alert), from the VERIFIED signed monitor history (optional input).
+  // Field contract: castle-gate/monitor/slo.js; null when no signed history was supplied.
+  let responseTime = null;
+  if (opts.monitorStateDir) {
+    if (!opts.monitorPublicKeyPem) throw new HistoryError('--monitor-state needs --monitor-key (the monitor public key).');
+    const stream = opts.monitorStream || monitorHistory.streamFor(origin);
+    responseTime = responseTimesFromState(opts.monitorStateDir, stream, opts.monitorPublicKeyPem, { from: period.start, to: period.end });
+  }
+
   // Overall status & recommendations
   const openCritAlerts = alerts.filter(a => !a.resolved_at && a.severity === 'critical').length;
   const openHighAlerts = alerts.filter(a => !a.resolved_at && a.severity === 'high').length;
   const openCritVulns = vOpen.filter(v => v.severity === 'critical').length;
   const openHighVulns = vOpen.filter(v => v.severity === 'high').length;
   const recs = [];
+  if (responseTime && !responseTime.verified) recs.push('El historial firmado del monitoreo no se pudo verificar; los tiempos de respuesta no se muestran.');
   if (!h.integrity.chain_ok) recs.push('El historial de monitoreo tiene registros que no cuadran. Lo revisaremos y te confirmaremos si hubo algún problema.');
   if (seal.state === 'SUSPENDED' || seal.state === 'NOT_VERIFIED') recs.push('El sello no está activo. Hay que atender los puntos pendientes para recuperarlo.');
   if (openCritAlerts || openCritVulns) recs.push('Hay problemas críticos abiertos: conviene corregirlos de inmediato.');
@@ -288,6 +301,7 @@ function buildMonthlyReportData(opts) {
     },
     changes: { headers: headerChanges, integrity: integrityChanges, missing_security_headers: missingHeaders },
     alerts,
+    response_time: responseTime,
     controls: CONTROLS_ES,
     recommendations: recs,
     notes: certs.notes
@@ -325,6 +339,19 @@ function table(headers, rows, empty) {
 }
 
 function plural(n, one, many) { return `${n} ${n === 1 ? one : many}`; }
+
+function rtValue(rt) {
+  if (!rt.verified) return 'No verificado';
+  return rt.monitor.p95_seconds === null ? 'Sin eventos' : `${rt.monitor.p95_seconds} s`;
+}
+
+function rtHint(rt) {
+  if (!rt.verified) return 'historial firmado no verificable';
+  const m = rt.monitor;
+  const sh = rt.shield;
+  const mon = m.samples ? `p50 ${m.p50_seconds} s · p95 ${m.p95_seconds} s (meta < ${m.target_seconds} s)` : `meta < ${m.target_seconds} s`;
+  return sh.samples ? `${mon} · escudo p95 ${sh.p95_seconds} s` : mon;
+}
 
 function sev(s) { return `<span class="sev sev-${e(s)}">${e(SEV_ES[s] || s)}</span>`; }
 
@@ -404,7 +431,7 @@ h2{break-after:avoid}table,.tile,.hero,.controls section{break-inside:avoid}a{co
 <body>
 <main>
 <header class="top">
-<div><div class="brand"><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 1.8 3.6 5v6.2c0 5.2 3.6 9.9 8.4 11 4.8-1.1 8.4-5.8 8.4-11V5L12 1.8z" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>Castle Gate</div>
+<div><div class="brand">${guardianSvg({ size: 40, idPrefix: 'cg-report-mark' })}Castle Gate · Guardia</div>
 <h1>Reporte mensual de protección</h1>
 <div class="sub">${e(data.site)} · ${e(data.period.label)}</div></div>
 <div class="sub">Generado el ${e(fmtDate(data.generated_at, true))}</div>
@@ -423,6 +450,7 @@ ${tile('Publicaciones evaluadas', String(data.releases.length), plural(data.rele
 ${tile('Vulnerabilidades', plural(v.fixed.length, 'corregida', 'corregidas'), `${plural(v.found.length, 'detectada', 'detectadas')} · ${plural(v.open.length, 'pendiente', 'pendientes')}`)}
 ${tile('Tiempo para corregir', ttf, 'mediana del mes')}
 ${tile('Alertas', String(data.alerts.length), plural(data.alerts.filter(x => !x.resolved_at).length, 'abierta', 'abiertas'))}
+${data.response_time ? tile('Tiempo de respuesta', rtValue(data.response_time), rtHint(data.response_time)) : ''}
 </div>
 <div class="bar" role="img" aria-label="Disponibilidad ${e(a.percent === null ? 'sin datos' : `${a.percent} por ciento`)}"><span style="width:${pct}%"></span></div>
 

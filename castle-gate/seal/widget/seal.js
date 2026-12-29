@@ -16,6 +16,10 @@
  *
  * The AUTHORITY / KEY constants are filled in by `castle-gate seal widget`. Unbuilt copies
  * (placeholders still present) always render "No verificado".
+ *
+ * Variant "guardian" (`seal widget --style guardian`): the expanded view — a larger card with the
+ * Castle Gate dragon-guard mark and "Sitio vigilado por Castle Gate" (only for a statement that
+ * verified). The verification logic is identical for every variant.
  */
 (function () {
   'use strict';
@@ -23,6 +27,8 @@
   var AUTHORITY = '__CASTLE_SEAL_AUTHORITY__';
   var AUTHORITY_KEY = '__CASTLE_SEAL_KEY__';       // raw Ed25519 public key, base64url
   var AUTHORITY_KEY_ID = '__CASTLE_SEAL_KEY_ID__'; // "ed25519:<16 hex>"
+  var VARIANT = '__CASTLE_SEAL_VARIANT__';         // "default" | "guardian"
+  var GUARDIAN = '__CASTLE_SEAL_GUARDIAN__';       // dragon-guard mark paths (guardian variant)
   var PAYLOAD_TYPE = 'application/vnd.castle-gate.seal-statement+json';
   var STATEMENT_TYPE = 'https://grupocastillo.lat/castle-gate/seal-statement/v1';
   var MAX_VALIDITY_MS = 48 * 3600 * 1000;
@@ -188,6 +194,11 @@
     '.n{border-color:#6b6b6b;color:#d0d0d0}' +
     '.a{border-color:#b7791f}' +
     '.x{border-color:#9b2c2c}' +
+    '.s.gx{border-radius:16px;gap:12px;min-height:64px;padding:10px 18px 10px 10px}' +
+    '.gx .i{width:44px;height:44px}.gx .t{display:flex;flex-direction:column;gap:2px}' +
+    '.gx .w{color:#bdb6a4;font-size:11px;letter-spacing:.08em;text-transform:uppercase}' +
+    '@keyframes cgw{0%,100%{filter:drop-shadow(0 0 0 rgba(201,162,39,0))}50%{filter:drop-shadow(0 0 6px rgba(201,162,39,.6))}}' +
+    '@media (prefers-reduced-motion:no-preference){.gx.p .i{animation:cgw 3.2s ease-in-out infinite}}' +
     '@media (prefers-color-scheme: light){.s{background:#fffdf6;color:#1b1b1b}a.s:hover{background:#f7f1dc}' +
     '.t strong{color:#6b5200}.d{color:#4a4a4a}.n{color:#333;border-color:#8a8a8a}}';
 
@@ -217,6 +228,37 @@
       c.setAttribute('stroke-linecap', 'round');
       c.setAttribute('stroke-linejoin', 'round');
       svg.appendChild(c);
+    }
+    return svg;
+  }
+
+  function guardianMode() {
+    return VARIANT === 'guardian' && Object.prototype.toString.call(GUARDIAN) === '[object Array]' && GUARDIAN.length > 0;
+  }
+
+  /** The dragon-guard mark, drawn from the pinned path list (text-free, no external request). */
+  function guardianIcon(color) {
+    var ns = 'http://www.w3.org/2000/svg';
+    var svg = d.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 64 64');
+    svg.setAttribute('class', 'i');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    for (var i = 0; i < GUARDIAN.length; i++) {
+      var g = GUARDIAN[i];
+      if (!g || typeof g.d !== 'string' || !/^[MLHVCZ0-9 .,-]+$/i.test(g.d)) continue;
+      var p = d.createElementNS(ns, 'path');
+      p.setAttribute('d', g.d);
+      if (g.kind === 'fill') {
+        p.setAttribute('fill', color);
+      } else {
+        p.setAttribute('fill', 'none');
+        p.setAttribute('stroke', color);
+        p.setAttribute('stroke-width', g.kind === 'shield' ? '2.6' : '1.9');
+        p.setAttribute('stroke-linecap', 'round');
+        p.setAttribute('stroke-linejoin', 'round');
+      }
+      svg.appendChild(p);
     }
     return svg;
   }
@@ -276,9 +318,10 @@
       el = d.createElement('span');
       el.setAttribute('role', 'img');
     }
-    el.setAttribute('class', 's ' + (state === 'protected' ? 'p' : state === 'attention' ? 'a' : state === 'suspended' ? 'x' : 'n'));
-    el.setAttribute('aria-label', label);
-    el.appendChild(svgIcon(color, check));
+    var guardian = guardianMode();
+    el.setAttribute('class', 's ' + (guardian ? 'gx ' : '') + (state === 'protected' ? 'p' : state === 'attention' ? 'a' : state === 'suspended' ? 'x' : 'n'));
+    el.setAttribute('aria-label', guardian && st ? 'Sitio vigilado por Castle Gate. ' + label : label);
+    el.appendChild(guardian ? guardianIcon(color) : svgIcon(color, check));
     var text = d.createElement('span');
     text.setAttribute('class', 't');
     var strong = d.createElement('strong');
@@ -288,9 +331,16 @@
     sep.textContent = ' · ' + detail;
     text.appendChild(strong);
     text.appendChild(sep);
+    if (guardian && st) {
+      var watch = d.createElement('span');
+      watch.setAttribute('class', 'w');
+      watch.textContent = 'Sitio vigilado por Castle Gate';
+      text.appendChild(watch);
+    }
     el.appendChild(text);
     root.appendChild(el);
     host.setAttribute('data-castle-seal-state', state);
+    if (guardian) host.setAttribute('data-castle-seal-variant', 'guardian');
     if (result && !result.ok) host.setAttribute('data-castle-seal-reason', result.reason);
     return state;
   }

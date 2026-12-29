@@ -33,7 +33,9 @@ castle-gate seal — verifiable "Protegido por Castle Gate" seal
       Offline: pinned-key signature, origin binding, expiry (<= 48 h), status and log inclusion.
 
   seal widget  --authority <https origin> --authority-key <authority-public.pem> --out-dir <dir>
+               [--style default|guardian]
       Builds seal.js (authority + key pinned), seal.svg and an embed snippet with SRI.
+      --style guardian: expanded card with the dragon-guard mark ("Sitio vigilado por Castle Gate").
 
   seal page    --statement <statement.json> --authority-key <authority-public.pem> --site <https origin> --out <page.html>
       Static public verification page (only for a statement that verifies).
@@ -138,7 +140,8 @@ const VERIFY_SPECS = {
 const WIDGET_SPECS = {
   '--authority': { key: 'authority', kind: 'string', required: true },
   '--authority-key': { key: 'authorityKey', kind: 'string', required: true },
-  '--out-dir': { key: 'outDir', kind: 'string', required: true }
+  '--out-dir': { key: 'outDir', kind: 'string', required: true },
+  '--style': { key: 'style', kind: 'string' }
 };
 
 const PAGE_SPECS = {
@@ -205,8 +208,9 @@ function cmdVerify(a, now) {
 }
 
 function cmdWidget(a) {
-  const res = seal.widget.writeWidget({ authorityOrigin: a.authority, authorityPublicKeyPem: seal.loadPublicKeyPem(a.authorityKey), outDir: a.outDir });
-  console.log(`Widget built for authority ${res.authority} (key ${res.key_id}).`);
+  if (a.style !== null && !seal.widget.STYLES.includes(a.style)) return cliError(`--style must be ${seal.widget.STYLES.join(' or ')} (got "${a.style}").`);
+  const res = seal.widget.writeWidget({ authorityOrigin: a.authority, authorityPublicKeyPem: seal.loadPublicKeyPem(a.authorityKey), outDir: a.outDir, style: a.style || 'default' });
+  console.log(`Widget built for authority ${res.authority} (key ${res.key_id}, style ${res.style}).`);
   for (const f of res.files) console.log(`  ${f}`);
   console.log(`  SRI ${res.sri}`);
   return EXIT.OK;

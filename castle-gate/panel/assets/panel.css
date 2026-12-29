@@ -1,0 +1,67 @@
+/* Castle Gate client panel — OLED black, gold accent, mobile first, symmetric, quiet motion. */
+:root{--bg:#000;--card:#070707;--card2:#0c0c0c;--line:#1c1c1c;--fg:#f3efe4;--mut:#a39d8f;--gold:#c9a227;--goldt:#e3c35c;--ok:#4fbf83;--warn:#e0a53a;--bad:#f06060;--gray:#8b8b8b;--r:18px}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%;background:var(--bg)}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;letter-spacing:.005em}
+a{color:var(--goldt);text-underline-offset:3px}
+a:focus-visible,button:focus-visible,summary:focus-visible{outline:2px solid var(--gold);outline-offset:3px;border-radius:6px}
+.wrap{max-width:1040px;margin:0 auto;padding:22px 16px 40px}
+.skip{position:absolute;left:-999px}.skip:focus{left:12px;top:12px;background:var(--card);padding:8px 12px;z-index:9}
+header.top{display:flex;flex-direction:column;align-items:center;text-align:center;gap:10px;padding:18px 0 22px;border-bottom:1px solid var(--line)}
+.mark svg{display:block;width:84px;height:84px;filter:drop-shadow(0 0 18px rgba(201,162,39,.22))}
+.brand{color:var(--goldt);font-weight:650;letter-spacing:.18em;text-transform:uppercase;font-size:.78rem}
+h1{margin:0;font-size:1.55rem;line-height:1.25;font-weight:650}
+.site{color:var(--mut);font-size:.92rem;word-break:break-all}
+.watch{display:inline-flex;align-items:center;gap:8px;border:1px solid rgba(201,162,39,.45);border-radius:999px;padding:4px 14px;color:var(--goldt);font-size:.8rem;letter-spacing:.06em;text-transform:uppercase}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--gold);box-shadow:0 0 0 0 rgba(201,162,39,.6)}
+.hero{margin:22px auto 6px;max-width:720px;text-align:center;background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:22px 20px}
+.pill{display:inline-block;font-weight:700;font-size:1.25rem;padding:6px 18px;border-radius:999px;border:1px solid currentColor}
+[data-level="ok"]{color:var(--ok)}[data-level="attention"]{color:var(--warn)}[data-level="critical"]{color:var(--bad)}[data-level="unverified"]{color:var(--gray)}
+.hero p{margin:12px 0 0;color:var(--mut)}
+.live{margin-top:10px;color:var(--mut);font-size:.82rem}
+.banner{margin:14px auto 0;max-width:720px;display:flex;justify-content:center;align-items:center;gap:12px;flex-wrap:wrap;background:var(--card2);border:1px solid var(--gold);border-radius:14px;padding:10px 14px;color:var(--goldt)}
+.banner[hidden]{display:none}
+button{font:inherit;color:#000;background:var(--gold);border:0;border-radius:999px;padding:6px 16px;font-weight:650;cursor:pointer}
+button:hover{background:var(--goldt)}
+.grid{display:grid;grid-template-columns:1fr;gap:14px;margin-top:22px}
+@media (min-width:760px){.grid{grid-template-columns:1fr 1fr}.wide{grid-column:1 / -1}}
+section.card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:18px 18px 16px;min-width:0}
+section.card h2{margin:0 0 12px;font-size:.82rem;letter-spacing:.14em;text-transform:uppercase;color:var(--goldt);font-weight:650;display:flex;justify-content:space-between;gap:10px;align-items:center}
+.state{font-size:.72rem;letter-spacing:.06em;border:1px solid currentColor;border-radius:999px;padding:1px 10px;text-transform:none}
+.state[data-v="yes"]{color:var(--ok)}.state[data-v="no"]{color:var(--gray)}.state[data-v="na"]{color:var(--mut)}
+.big{font-size:1.6rem;font-weight:700;line-height:1.2}
+.muted{color:var(--mut);font-size:.88rem}
+dl.kv{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;margin:10px 0 0;font-size:.9rem}
+dl.kv dt{color:var(--mut)}dl.kv dd{margin:0;text-align:right;word-break:break-word}
+.chips{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:2px 0 12px}
+.chip{text-align:center;border:1px solid var(--line);border-radius:12px;padding:8px 4px;background:var(--card2)}
+.chip b{display:block;font-size:1.3rem}
+.chip span{font-size:.72rem;color:var(--mut);text-transform:uppercase;letter-spacing:.06em}
+.chip.critical b{color:var(--bad)}.chip.high b{color:var(--warn)}.chip.medium b{color:var(--goldt)}.chip.low b{color:var(--mut)}
+ul.list{list-style:none;margin:0;padding:0;display:grid;gap:10px}
+ul.list li{background:var(--card2);border:1px solid var(--line);border-radius:14px;padding:12px 14px}
+.sev{display:inline-block;font-size:.72rem;border:1px solid currentColor;border-radius:999px;padding:0 9px;margin-right:6px}
+.sev.critical{color:var(--bad)}.sev.high{color:var(--warn)}.sev.medium{color:var(--goldt)}.sev.low{color:var(--mut)}.sev.info{color:var(--mut)}
+.plain{font-weight:600}
+.doing{color:var(--mut);font-size:.88rem;margin-top:4px}
+.doing::before{content:"Qué está haciendo Castle Gate: ";color:var(--goldt)}
+details{margin-top:6px;color:var(--mut);font-size:.8rem}
+summary{cursor:pointer}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.78rem;word-break:break-all;color:var(--fg)}
+.empty{color:var(--mut);border:1px dashed var(--line);border-radius:14px;padding:12px 14px;text-align:center}
+.nv{color:var(--gray);border:1px dashed #333;border-radius:14px;padding:14px;text-align:center}
+.nv strong{display:block;color:var(--fg);font-size:1.05rem}
+.rt{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.rt div{background:var(--card2);border:1px solid var(--line);border-radius:14px;padding:12px;text-align:center}
+.met-yes{color:var(--ok)}.met-no{color:var(--bad)}.met-na{color:var(--mut)}
+footer{margin-top:28px;padding-top:16px;border-top:1px solid var(--line);color:var(--mut);font-size:.78rem;text-align:center}
+@keyframes rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(201,162,39,.55)}70%{box-shadow:0 0 0 9px rgba(201,162,39,0)}100%{box-shadow:0 0 0 0 rgba(201,162,39,0)}}
+@keyframes glow{0%,100%{filter:drop-shadow(0 0 12px rgba(201,162,39,.18))}50%{filter:drop-shadow(0 0 22px rgba(201,162,39,.42))}}
+@media (prefers-reduced-motion:no-preference){
+  .hero,section.card{animation:rise .5s ease-out both}
+  section.card:nth-child(2){animation-delay:.05s}section.card:nth-child(3){animation-delay:.1s}section.card:nth-child(4){animation-delay:.15s}
+  .dot{animation:pulse 2.4s ease-out infinite}
+  .mark svg{animation:glow 4s ease-in-out infinite}
+}
+@media print{:root{--bg:#fff;--card:#fff;--card2:#fff;--fg:#000;--mut:#444;--line:#bbb}.banner,.live{display:none}}
