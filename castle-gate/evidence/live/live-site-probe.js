@@ -232,6 +232,71 @@ function certFacts(cert) {
   };
 }
 
+const SIG_ALG_OIDS = Object.freeze({
+  '1.2.840.113549.1.1.4': 'md5WithRSAEncryption', '1.2.840.113549.1.1.5': 'sha1WithRSAEncryption',
+  '1.2.840.113549.1.1.11': 'sha256WithRSAEncryption', '1.2.840.113549.1.1.12': 'sha384WithRSAEncryption',
+  '1.2.840.113549.1.1.13': 'sha512WithRSAEncryption', '1.2.840.113549.1.1.10': 'RSASSA-PSS',
+  '1.2.840.10045.4.1': 'ecdsa-with-SHA1', '1.2.840.10045.4.3.2': 'ecdsa-with-SHA256',
+  '1.2.840.10045.4.3.3': 'ecdsa-with-SHA384', '1.2.840.10045.4.3.4': 'ecdsa-with-SHA512',
+  '1.3.101.112': 'Ed25519', '1.3.101.113': 'Ed448'
+});
+
+/** Reads the outer signatureAlgorithm OID of a DER X.509 certificate (Certificate ::= SEQUENCE {tbs, sigAlg, sig}). */
+function signatureAlgorithmOf(der) {
+  try {
+    const len = (buf, off) => {
+      const b = buf[off];
+      if (b < 0x80) return [b, off + 1];
+      const n = b & 0x7f;
+      if (n < 1 || n > 4) throw new Error('bad DER length');
+      let v = 0;
+      for (let i = 0; i < n; i++) v = (v * 256) + buf[off + 1 + i];
+      return [v, off + 1 + n];
+    };
+    if (!Buffer.isBuffer(der) || der[0] !== 0x30) return null;
+    let [, off] = len(der, 1);                 // into Certificate
+    if (der[off] !== 0x30) return null;
+    const [tbsLen, tbsBody] = len(der, off + 1);
+    off = tbsBody + tbsLen;                    // skip tbsCertificate
+    if (der[off] !== 0x30) return null;
+    const [, algBody] = len(der, off + 1);
+    if (der[algBody] !== 0x06) return null;
+    const [oidLen, oidBody] = len(der, algBody + 1);
+    const bytes = der.subarray(oidBody, oidBody + oidLen);
+    const parts = [Math.floor(bytes[0] / 40), bytes[0] % 40];
+    let v = 0;
+    for (let i = 1; i < bytes.length; i++) { v = (v * 128) + (bytes[i] & 0x7f); if (!(bytes[i] & 0x80)) { parts.push(v); v = 0; } }
+    const oid = parts.join('.');
+    return { oid, name: SIG_ALG_OIDS[oid] || null };
+  } catch (e) { return null; }
+}
+
+/** Per-certificate facts of the presented chain (leaf first): key type/size, signature algorithm, validity, SPKI pin. */
+function chainFacts(cert) {
+  const out = [];
+  const seen = new Set();
+  for (let c = cert; c && c.fingerprint256 && !seen.has(c.fingerprint256) && out.length < 10; c = c.issuerCertificate) {
+    seen.add(c.fingerprint256);
+    let keyType = null; let keyBits = c.bits || null; let curve = c.asn1Curve || c.nistCurve || null; let spki = null;
+    try {
+      const x = new crypto.X509Certificate(c.raw);
+      const pk = x.publicKey;
+      keyType = pk.asymmetricKeyType || null;
+      const d = pk.asymmetricKeyDetails || {};
+      if (d.modulusLength) keyBits = d.modulusLength;
+      if (d.namedCurve) curve = d.namedCurve;
+      spki = crypto.createHash('sha256').update(pk.export({ type: 'spki', format: 'der' })).digest('base64');
+    } catch (e) { /* facts stay partial */ }
+    const sig = c.raw ? signatureAlgorithmOf(c.raw) : null;
+    out.push({
+      subject: certFacts(c).subject, issuer: certFacts(c).issuer, valid_from: c.valid_from || null, valid_to: c.valid_to || null,
+      fingerprint_sha256: c.fingerprint256, serial_number: c.serialNumber || null, key_type: keyType, key_bits: keyBits, key_curve: curve,
+      spki_sha256: spki, signature_algorithm: sig ? (sig.name || sig.oid) : null, self_signed: c.issuerCertificate === c || (c.issuerCertificate && c.issuerCertificate.fingerprint256 === c.fingerprint256) || false
+    });
+  }
+  return out;
+}
+
 /** One TLS handshake (SNI, ALPN h2/http1.1). No application data is sent. */
 function tlsHandshake(ctx, { verify }) {
   return new Promise((resolve) => {
@@ -275,7 +340,8 @@ function tlsHandshake(ctx, { verify }) {
         protocol: socket.getProtocol(),
         cipher: cipher.standardName || cipher.name || null,
         alpn: socket.alpnProtocol || null,
-        certificate: certFacts(cert)
+        certificate: certFacts(cert),
+        ...(ctx.detailedChain ? { peer_chain: chainFacts(cert) } : {})
       });
     });
     socket.once('error', (err) => finish({ ok: false, error: errorRecord(err) }));
@@ -378,6 +444,8 @@ function fetchOnce(ctx, { scheme, path, label, accept }) {
             http_version: res.httpVersion,
             headers: redactHeaders(res.headers),
             raw_headers: res.rawHeaders.map((h, i, arr) => (i % 2 === 1 && String(arr[i - 1]).toLowerCase() === 'set-cookie') ? `${String(h).split('=')[0].trim()}=<redacted>` : h),
+            ...(res.headers['set-cookie'] ? { set_cookie_attributes: (Array.isArray(res.headers['set-cookie']) ? res.headers['set-cookie'] : [res.headers['set-cookie']])
+              .map(c => ({ name: String(c).split('=')[0].trim(), attributes: String(c).split(';').slice(1).map(a => a.trim()).filter(Boolean).slice(0, 20) })) } : {}),
             body_bytes: raw.length,
             body_sha256: crypto.createHash('sha256').update(raw).digest('hex'),
             decoded_bytes: body ? body.length : null,
@@ -943,5 +1011,12 @@ module.exports = {
   liveBinding,
   // exported for unit tests
   scanStack,
-  normalizeLivePath
+  normalizeLivePath,
+  // Budgeted primitives & validators reused by the continuous monitor (castle-gate/monitor).
+  internals: Object.freeze({
+    makeContext, reserve, tlsHandshake, fetchOnce, fetchPage, inspectLocation, headerValues, metaCsp,
+    discoverSitemapPaths, sameOriginPath, evaluateTls, evaluatePlainHttp, evaluatePageCsp, evaluatePageFrame,
+    headerCheck, aggregatePages, evaluateVersionDisclosure, errorRecord, chainFacts, signatureAlgorithmOf,
+    readLiveCa, toolVersion, MAX_EXTRA_PATHS, MAX_REDIRECT_HOPS, MAX_BODY_BYTES
+  })
 };

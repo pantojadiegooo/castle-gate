@@ -14,6 +14,7 @@
  *   key-backup     Encrypts and backs up an Ed25519 private key using AES-256-GCM.
  *   key-restore    Restores an Ed25519 private key from an encrypted backup envelope.
  *   attest         Signs a manual-review attestation for a manual-eligible CQS control.
+ *   monitor        Continuous production monitoring (baseline|run|vulns|verify|remediate; see monitor-cmd.js).
  *   version        Displays engine and frozen specification metadata.
  *   help           Displays usage and command syntax.
  *
@@ -184,6 +185,9 @@ Manual Review Attestations (attest):
                      (--commit <40-hex sha> | --site-url <https url> (--dir <built site> | --content-digest sha256:<hex>))
                      [--na-reason "<why>"  (required with N/A)]
   The output file is a JSON array; an existing attestations file is appended to.
+
+Continuous Production Monitoring (monitor):
+  castle-gate monitor baseline|run|vulns|verify|remediate ...   (castle-gate monitor help)
 `;
 
 function printUsage(stream = process.stdout) {
@@ -1687,6 +1691,8 @@ function cmdEvaluate(args) {
  * @param {{onScanComplete?: Function}} [hooks] Programmatic hooks (used by the GitHub Action entry)
  */
 async function runCli(rawArgs, hooks = {}) {
+  // `monitor` has its own strict parser (castle-gate/cli/monitor-cmd.js).
+  if (Array.isArray(rawArgs) && rawArgs[0] === 'monitor') return require('./monitor-cmd').runMonitorCli(rawArgs.slice(1).map(String));
   const args = parseArgs(rawArgs);
 
   if (args.errors.length > 0) {
