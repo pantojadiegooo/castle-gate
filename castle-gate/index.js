@@ -61,6 +61,7 @@ const { CisaKevAdapter } = require('./evidence/adapters/cisa-kev-adapter');
 const { EpssAdapter } = require('./evidence/adapters/epss-adapter');
 const { ContainerAdapter } = require('./evidence/adapters/container-adapter');
 const { IacAdapter } = require('./evidence/adapters/iac-adapter');
+const reportIngestion = require('./evidence/ingestion');
 const { SupplyChainCache } = require('./evidence/supply-chain-cache');
 const { calculateRiskPriority } = require('./evidence/risk-priority-calculator');
 const { evaluateSupplyChainRules } = require('./policy/supply-chain-evaluator');
@@ -463,6 +464,11 @@ module.exports = {
   EpssAdapter,
   ContainerAdapter,
   IacAdapter,
+
+  // Operator report ingestion (Lighthouse LHR, CrUX, SARIF 2.1.0, dependency audit mapping)
+  loadOperatorReports: reportIngestion.loadOperatorReports,
+  applyIngestedEvidence: reportIngestion.applyIngestedEvidence,
+  IngestionError: reportIngestion.IngestionError,
   SupplyChainCache,
   calculateRiskPriority,
   evaluateSupplyChainRules,

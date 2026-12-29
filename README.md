@@ -93,6 +93,26 @@ castle-gate scan \
 * **Supply-chain errors are evidence.** `supply_chain_evidence.dependency_audit` is `{status, tool, reason}` with `status` `PASS | FAIL | N/A | INCONCLUSIVE | UNEXECUTED`. `N/A` only means there is no dependency manifest. A `package.json` without `package-lock.json`/`npm-shrinkwrap.json`, an unsupported or malformed lockfile, offline mode with locked dependencies, an OSV error or an `INCONCLUSIVE` adapter result are all `INCONCLUSIVE`, which cannot pass at C4 and above. An unavailable CISA KEV catalog sets `supply_chain_evidence.cisa_kev.catalog_available=false`. A build-provenance failure is recorded in `scan_integrity.provenance_error` and marks the scan incomplete, which is never a pass.
 * **Diagnostics go to stderr:** configuration warnings (`[CONFIG WARNING]`, e.g. keys dropped from a repository config), the resolved level and an `[EVIDENCE]` summary of measured weight, unexecuted controls, scan integrity and dependency audit.
 
+### Ingesting external reports (Lighthouse, CrUX, SARIF)
+```bash
+castle-gate scan --dir . --level C4 --commit "$(git rev-parse HEAD)" \
+  --site-url https://www.example.com \
+  --lighthouse ./reports/lhr/ \
+  --crux ./reports/crux.json \
+  --sarif ./reports/semgrep.sarif --sarif ./reports/gitleaks.sarif \
+  --report-max-age-hours 24
+```
+Reports are read only from these operator flags (never discovered in the scanned repository), validated strictly and bound into the signed evidence: `gate_evidence.ingested_reports` records the flag, path and SHA-256 of each file, in `evidence.json` and in the reevaluation package. A malformed report, a report for another host than `--site-url`, a SARIF whose `versionControlProvenance` names another commit than `--commit`, an unsupported SARIF tool or the same report given twice exits 3.
+
+| Source | Controls | Rule |
+| :--- | :--- | :--- |
+| `--lighthouse` (LHR, navigation mode, Lighthouse ≥ 10; repeatable or a directory) | PER-01.1 LCP ≤ 2.5 s · PER-03.1 CLS ≤ 0.1 · PER-02.1 **TBT ≤ 200 ms as the documented lab proxy for INP** (navigation runs cannot measure INP) · PER-04.3 `uses-text-compression` · PER-04.4 `uses-http2` (UNEXECUTED when the audit is absent) · ACC-03.1 `color-contrast` · UX-02.1 `tap-targets` (a `target-size` failure also fails it) · UX-02.2 `target-size` · UX-01.2 `font-size` + `viewport` · SEC-05.2 FAIL only, when console errors carry server stack traces | Upper median per URL, worst URL wins. Thresholds are the registry's, tightened at C5/C6. LCP between 2.5 s and 4 s is non-compliant (FAIL). Reports older than `--report-max-age-hours` (default 24, from `fetchTime`) and unthrottled runs (`throttlingMethod: provided`) are UNEXECUTED. Mixed form factors exit 3. |
+| `--crux` (`records:queryRecord` response) | PER-01.2 LCP p75 ≤ 2500 ms · PER-02.2 INP p75 ≤ 200 ms · PER-03.2 CLS p75 ≤ 0.1 | `NOT_FOUND` or a missing metric is N/A ("insufficient real-user traffic in CrUX"). Other API errors and records older than max age + 96 h are UNEXECUTED. |
+| `--sarif` (SARIF 2.1.0; repeatable) | Semgrep: SEC-04.1 injection, SEC-04.2 XSS · Gitleaks / TruffleHog: SEC-05.1 | Error/warning-level Semgrep results FAIL the control, error-level ones also trigger GB-03. Any secret-scanner result FAILs SEC-05.1 and triggers GB-02. Zero results PASS only the categories the run's ruleset declares. A run without `results` or with a failed invocation is UNEXECUTED. SARIF suppressions are ignored (use governed waivers). |
+| dependency audit | MNT-02.2 from `supply_chain_evidence.dependency_audit` (INCONCLUSIVE ⇒ UNEXECUTED) · MNT-02.1 adds SRI integrity for every locked package, pinned git dependencies, no plain-http resolution and floating specs beyond `*`/`latest`/`>=` | yarn/pnpm lockfiles are UNEXECUTED for MNT-02.1. |
+
+Without a report, its controls are UNEXECUTED, never PASS. An external PASS never overrides a native FAIL or UNEXECUTED (precedence FAIL > UNEXECUTED > PASS > N/A). The Action takes the same reports as the inputs `lighthouse`, `crux`, `sarif` (one path per line), `site-url` and `report-max-age-hours`.
+
 ### Reevaluating a signed package against new threat intelligence
 ```bash
 castle-gate reevaluate \
