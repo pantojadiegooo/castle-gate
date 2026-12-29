@@ -68,7 +68,7 @@ const PRODUCED_CONTROLS = Object.freeze([
 ]);
 // Controls another native probe also measures from source; when no built site exists at all,
 // this probe stays silent on them instead of overriding that evidence with UNEXECUTED.
-const SHARED_WITH_SOURCE_PROBES = new Set(['ACC-01.1', 'ACC-04.1', 'SEO-02.1']);
+const SHARED_WITH_SOURCE_PROBES = new Set(['ACC-01.1', 'ACC-04.1', 'SEO-02.1', 'SEC-04.2']);
 // ACC-02.2 is FAIL-only here (a static CSS check cannot prove visible focus); never emitted otherwise.
 
 const STOPWORDS = new Set(('para como esta este esto estos estas desde hasta sobre entre donde cuando porque pero ' +
