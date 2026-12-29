@@ -1512,6 +1512,19 @@ function installFatalHandlers(label = 'CASTLE GATE') {
   process.on('unhandledRejection', die('unhandled rejection'));
 }
 
+/**
+ * Exits only after stdout/stderr are flushed: process.exit() on a pipe drops whatever is still
+ * queued, which truncated large --json output (> 64 KiB) for CI consumers.
+ */
+function exitAfterFlush(code) {
+  process.exitCode = code;
+  let pending = 2;
+  const done = () => { if (--pending === 0) process.exit(code); };
+  setTimeout(() => process.exit(code), 30000).unref();
+  try { process.stdout.write('', done); } catch (e) { done(); }
+  try { process.stderr.write('', done); } catch (e) { done(); }
+}
+
 /** Process entry point: runs the CLI and exits with a normalized code (crashes => 3). */
 function main(argv, label = 'CASTLE GATE') {
   installFatalHandlers(label);
@@ -1524,7 +1537,7 @@ function main(argv, label = 'CASTLE GATE') {
     return;
   }
   Promise.resolve(result).then(
-    code => process.exit(normalizeExitCode(code)),
+    code => exitAfterFlush(normalizeExitCode(code)),
     err => {
       console.error(`[${label} FATAL] ${(err && (err.stack || err.message)) || err}`);
       process.exit(EXIT_CLI_ERROR);

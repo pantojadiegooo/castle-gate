@@ -67,10 +67,26 @@ function completeSupplyChainEvidence(extra = {}) {
   };
 }
 
+/** Deploy config with valid security headers for every route (see deploy-config-probe). */
+const CLEAN_VERCEL_JSON = {
+  headers: [{
+    source: '/(.*)',
+    headers: [
+      { key: 'Content-Security-Policy', value: "default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'" },
+      { key: 'Strict-Transport-Security', value: 'max-age=63072000; includeSubDomains; preload' },
+      { key: 'X-Frame-Options', value: 'DENY' },
+      { key: 'X-Content-Type-Options', value: 'nosniff' },
+      { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
+      { key: 'Permissions-Policy', value: 'camera=(), microphone=(), geolocation=()' }
+    ]
+  }]
+};
+
 /** A small clean source tree that the native probes can scan (>= 1 source file). */
 function makeCleanSourceDir(prefix = 'castle-clean-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   fs.writeFileSync(path.join(dir, 'index.js'), "'use strict';\n\nfunction add(a, b) {\n  return a + b;\n}\n\nmodule.exports = { add };\n");
+  fs.writeFileSync(path.join(dir, 'vercel.json'), JSON.stringify(CLEAN_VERCEL_JSON, null, 2)); // a clean site ships its security headers
   return dir;
 }
 
