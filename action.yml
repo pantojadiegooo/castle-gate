@@ -35,6 +35,21 @@ inputs:
     description: 'Run in offline / air-gapped mode ("true" or "false"). Offline, a project with locked dependencies has an INCONCLUSIVE dependency audit and cannot pass at C4+.'
     required: false
     default: 'false'
+  lighthouse:
+    description: 'Optional Lighthouse LHR JSON file or directory of runs (navigation mode, lighthouse --output=json). Requires site-url. Median per URL; stale or unthrottled runs are UNEXECUTED.'
+    required: false
+  crux:
+    description: 'Optional CrUX API records:queryRecord response JSON for the site origin (NOT_FOUND => field controls N/A). Requires site-url.'
+    required: false
+  sarif:
+    description: 'Optional SARIF 2.1.0 reports from Semgrep, Gitleaks or TruffleHog, one path per line. Malformed SARIF fails the step (exit 3).'
+    required: false
+  site-url:
+    description: 'https URL of the audited site; every Lighthouse/CrUX report must be for this host or the step fails (exit 3).'
+    required: false
+  report-max-age-hours:
+    description: 'Maximum age in hours of ingested reports (from fetchTime); older reports are UNEXECUTED. Defaults to 24.'
+    required: false
 
 outputs:
   gate-decision:

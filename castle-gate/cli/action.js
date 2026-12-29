@@ -79,8 +79,16 @@ function buildScanArgs(env = process.env) {
   const commit = readInput('commit', env) || (typeof env.GITHUB_SHA === 'string' ? env.GITHUB_SHA.trim() : '');
   const signingKey = readInput('signing-key', env);
   const offline = parseBooleanInput('offline', readInput('offline', env));
+  // Operator-supplied external reports (never discovered in the scanned repository).
+  const lighthouse = readInput('lighthouse', env);
+  const crux = readInput('crux', env);
+  const sarifList = readInput('sarif', env).split(/\r?\n/).map(v => v.trim()).filter(Boolean);
+  const siteUrl = readInput('site-url', env);
+  const reportMaxAge = readInput('report-max-age-hours', env);
 
-  for (const [name, value] of [['directory', directory], ['output-dir', outputDir], ['environment', environment], ['project-name', projectName], ['commit', commit], ['signing-key', signingKey]]) {
+  const checked = [['directory', directory], ['output-dir', outputDir], ['environment', environment], ['project-name', projectName], ['commit', commit], ['signing-key', signingKey],
+    ['lighthouse', lighthouse], ['crux', crux], ['site-url', siteUrl], ['report-max-age-hours', reportMaxAge], ...sarifList.map(v => ['sarif', v])];
+  for (const [name, value] of checked) {
     if (/[\r\n\0]/.test(value)) throw Object.assign(new Error(`Input "${name}" contains control characters.`), { exitCode: EXIT_CLI_ERROR });
     if (value.startsWith('-')) throw Object.assign(new Error(`Input "${name}" may not start with "-".`), { exitCode: EXIT_CLI_ERROR });
   }
@@ -90,6 +98,11 @@ function buildScanArgs(env = process.env) {
   if (commit) argv.push('--commit', commit);
   if (signingKey) argv.push('--key', signingKey);
   if (offline) argv.push('--offline');
+  if (lighthouse) argv.push('--lighthouse', lighthouse);
+  if (crux) argv.push('--crux', crux);
+  for (const v of sarifList) argv.push('--sarif', v);
+  if (siteUrl) argv.push('--site-url', siteUrl);
+  if (reportMaxAge) argv.push('--report-max-age-hours', reportMaxAge);
   return { argv, level };
 }
 

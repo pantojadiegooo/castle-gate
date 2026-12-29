@@ -39,6 +39,7 @@ const { createKeyBackup, restoreKeyBackup, saveKeyBackupToFile } = require('../c
 const { loadCastleGateConfig } = require('../config/config-loader');
 const { verifyCommitAgainstHead } = require('../evidence/git-resolver');
 const { resolveApproverTrustRing } = require('../policy/approver-trust-ring');
+const { loadOperatorReports, applyIngestedEvidence, IngestionError, DEFAULT_REPORT_MAX_AGE_HOURS } = require('../evidence/ingestion');
 
 const EXIT_PASSED = 0;
 const EXIT_BLOCKED = 1;
@@ -136,6 +137,17 @@ Runtime Verification Options:
   --snapshot <path>          Runtime snapshot JSON
   --runtime-artifact <path>  Deployed artifact to observe
   --runtime-config <path>    Runtime configuration JSON
+
+External Report Ingestion (scan; reports are only read from these operator paths, never discovered
+in the scanned repository; each report's SHA-256 is bound into the signed evidence):
+  --lighthouse <file|dir>    Lighthouse LHR JSON (navigation mode); repeatable, or a directory of runs
+                             (median per URL, worst URL wins). Requires --site-url.
+  --crux <file>              CrUX API records:queryRecord response JSON (NOT_FOUND => field N/A).
+                             Requires --site-url.
+  --sarif <file>             SARIF 2.1.0 from Semgrep, Gitleaks or TruffleHog; repeatable.
+                             (verify: the single SARIF report bound to the certificate.)
+  --site-url <https url>     Audited site; every Lighthouse/CrUX report must be for this host.
+  --report-max-age-hours <n> Maximum report age from fetchTime (default ${DEFAULT_REPORT_MAX_AGE_HOURS}); stale => UNEXECUTED
 `;
 
 function printUsage(stream = process.stdout) {
@@ -151,7 +163,7 @@ const COMMANDS = new Set([
   'verify-cert', 'verify', 'reevaluate', 'verify-runtime', 'runtime-verify', 'scan', 'evaluate'
 ]);
 
-/** flag -> { key, kind } ; kind: bool | string | float | int | level */
+/** flag -> { key, kind } ; kind: bool | string | list (repeatable string) | float | int | level */
 const FLAG_SPECS = (() => {
   const specs = {};
   const def = (names, key, kind, range) => { for (const n of names) specs[n] = { key, kind, range }; };
@@ -179,7 +191,11 @@ const FLAG_SPECS = (() => {
   def(['--passphrase'], 'passphrase', 'string');
   def(['--out'], 'outPath', 'string');
   def(['--waivers'], 'waiversPath', 'string');
-  def(['--sarif'], 'sarifPath', 'string');
+  def(['--sarif'], 'sarifPaths', 'list');
+  def(['--lighthouse'], 'lighthousePaths', 'list');
+  def(['--crux'], 'cruxPath', 'string');
+  def(['--site-url'], 'siteUrl', 'string');
+  def(['--report-max-age-hours'], 'reportMaxAgeHours', 'float', [1, 8760]);
   def(['--sbom'], 'sbomPath', 'string');
   def(['--html', '--report'], 'reportHtmlPath', 'string');
   def(['--sign'], 'sign', 'bool');
@@ -218,7 +234,7 @@ const FLAG_SPECS = (() => {
 function defaultParsed() {
   const parsed = { command: null, errors: [] };
   for (const spec of Object.values(FLAG_SPECS)) {
-    parsed[spec.key] = spec.kind === 'bool' ? false : null;
+    parsed[spec.key] = spec.kind === 'bool' ? false : (spec.kind === 'list' ? [] : null);
   }
   return parsed;
 }
@@ -292,6 +308,14 @@ function parseArgs(args) {
     }
     if (value === '') {
       parsed.errors.push(`Option ${arg} requires a non-empty value.`);
+      continue;
+    }
+    if (spec.kind === 'list') {
+      if (parsed[spec.key].includes(value)) {
+        parsed.errors.push(`Option ${arg} was given the same value twice: "${value}".`);
+      } else {
+        parsed[spec.key].push(value);
+      }
       continue;
     }
     if (seen.has(spec.key)) {
@@ -709,6 +733,7 @@ function cmdVerify(args) {
     return cliError(`Unknown --type "${artifactType}". Expected release-certificate, evidence, runtime-snapshot or attestation.`);
   }
   if (isCertCommand) artifactType = 'release-certificate';
+  if (args.sarifPaths.length > 1) return cliError('verify binds exactly one SARIF report; --sarif was given more than once.');
 
   let pubKeyPem = null;
   if (args.keyPath) {
@@ -734,7 +759,7 @@ function cmdVerify(args) {
     expectedCommit: args.commit,
     expectedPolicyHash: args.expectedPolicyHash,
     reportHtmlPath: args.reportHtmlPath,
-    sarifPath: args.sarifPath,
+    sarifPath: args.sarifPaths.length ? args.sarifPaths[0] : null,
     sbomPath: args.sbomPath,
     subjectPath: args.subjectPath,
     transparencyReceiptPath: args.transparencyPath
@@ -1073,6 +1098,27 @@ async function cmdScan(args, hooks) {
     }
   }
 
+  // External reports: read and validated BEFORE the scan; any invalid report is a CLI error.
+  let ingestion;
+  try {
+    ingestion = loadOperatorReports({
+      lighthouse: args.lighthousePaths,
+      crux: args.cruxPath,
+      sarif: args.sarifPaths,
+      siteUrl: args.siteUrl,
+      maxAgeHours: args.reportMaxAgeHours,
+      commit: args.commit,
+      targetDir
+    });
+  } catch (err) {
+    if (err instanceof IngestionError) return cliError(`Report ingestion rejected: ${err.message}`);
+    throw err;
+  }
+  for (const b of ingestion.bindings) {
+    console.error(`[INGEST] ${b.flag} ${b.path} sha256=${b.sha256}${b.stale ? ' (STALE)' : ''}`);
+    if (b.inside_scanned_target) console.error(`[INGEST WARNING] ${b.path} lives inside the scanned target; make sure it was produced by this pipeline, not committed to the repository.`);
+  }
+
   const projectName = args.project || config.project_name || path.basename(path.resolve(targetDir));
   const environment = args.env || config.default_environment || 'production';
   const outputDir = args.outputDir || config.output_directory || './.castle';
@@ -1169,6 +1215,9 @@ async function cmdScan(args, hooks) {
   if (iacEvidence.findings.length > 0) {
     scanResult.detailed_findings['IacAdapter'] = iacEvidence.findings;
   }
+
+  // Map ingested reports and the dependency audit to CQS controls (bound into gate_evidence).
+  applyIngestedEvidence(scanResult, ingestion, { gateLevel: level, dependencyAudit: dependency.audit, targetDir });
 
   const supplyChainEvidence = {
     dependency_audit: dependency.audit,
@@ -1463,6 +1512,16 @@ async function runCli(rawArgs, hooks = {}) {
     printUsage(process.stderr);
     console.error('[CLI ERROR] No command given.');
     return EXIT_CLI_ERROR;
+  }
+
+  if (args.command !== 'scan' && args.command !== 'help' && args.command !== 'version') {
+    const scanOnly = [['--lighthouse', args.lighthousePaths.length > 0], ['--crux', args.cruxPath], ['--site-url', args.siteUrl], ['--report-max-age-hours', args.reportMaxAgeHours !== null]];
+    for (const [flag, used] of scanOnly) {
+      if (used) return cliError(`${flag} is only valid for "scan".`);
+    }
+    if (args.sarifPaths.length > 0 && args.command !== 'verify' && args.command !== 'verify-cert') {
+      return cliError('--sarif is only valid for "scan" (ingestion) and "verify" (bound SARIF report).');
+    }
   }
 
   switch (args.command) {
