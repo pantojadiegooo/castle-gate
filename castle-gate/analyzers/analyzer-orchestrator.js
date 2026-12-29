@@ -21,6 +21,8 @@ const { SecretsProbe } = require('./secrets-probe');
 const { CastleDuplicationProbe } = require('./duplication-probe');
 const { DeployConfigProbe } = require('./deploy-config-probe');
 const { RenderedSiteProbe } = require('./rendered-site-probe');
+const { WorkflowSecurityProbe } = require('./workflow-security-probe');
+const { LicenseComplianceProbe } = require('./license-compliance-probe');
 
 class AnalyzerOrchestrator {
   constructor(customProbes = null) {
@@ -33,7 +35,9 @@ class AnalyzerOrchestrator {
       new SecretsProbe(),
       new RenderedSiteProbe(),
       new CastleDuplicationProbe(),
-      new DeployConfigProbe()
+      new DeployConfigProbe(),
+      new WorkflowSecurityProbe(),
+      new LicenseComplianceProbe()
     ];
   }
 
