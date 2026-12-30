@@ -29,6 +29,8 @@ Tras integrar, lanzar el workflow completo. Verificar los dos checks del SHA en 
 
 Evaluar primero desde main y descargar el expediente privado del SHA exacto. Revisar el resultado C4 y calcular SHA-256 sobre los bytes de `site-manifest.json`. Para un PR, comprobar si GitHub exige el SHA de la fusión provisional. La decisión técnica del certificado de evaluación es un requisito previo del check central.
 
+Generar el par en la computadora del propietario, nunca en CI: `openssl genpkey -algorithm ed25519 -out approver-private.pem` y `openssl pkey -in approver-private.pem -pubout -out approver-public.pem`. Solo el contenido de `approver-public.pem` va a la variable. Para firmar una aprobación, con los datos del resumen de la validación (SHA del sitio, SHA del motor y digest del manifiesto): `node ci/sign-approval.cjs --key approver-private.pem --site-sha <sha> --core-sha <sha> --manifest <digest>`; el resultado se pega en `approval_proof` y vence en 50 minutos.
+
 Registrar en `CASTLE_APPROVER_PUBLIC_KEY` solo la clave pública Ed25519 en formato SPKI PEM. La clave privada se mantiene bajo custodia del aprobador, fuera de GitHub, CI y el firmante de auditoría. Una aprobación debe firmar los bytes UTF-8 de la lista JSON compacta, en este orden.
 
 ```text
