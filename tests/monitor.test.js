@@ -271,7 +271,7 @@ describe('monitor: site observation vs signed baseline', { skip: NO_OPENSSL }, (
     assert.strictEqual(chain[0].key_type, 'ec');
     // tiers
     const ev = require('../castle-gate/monitor/evaluator');
-    assert.deepStrictEqual(ev.EXPIRY_TIERS.map(t => [t[0], t[1]]), [[0, 'CRITICAL'], [7, 'CRITICAL'], [14, 'HIGH'], [30, 'MEDIUM']]);
+    assert.deepStrictEqual(ev.EXPIRY_TIERS.map(t => [t[0], t[1]]), [[0, 'CRITICAL'], [7, 'CRITICAL'], [14, 'HIGH'], [30, 'MEDIUM'], [60, 'LOW']]);
   });
 
   it('DNS drift via injected resolver: NS change HIGH, CAA removal HIGH, dangling CNAME CRITICAL', async () => {

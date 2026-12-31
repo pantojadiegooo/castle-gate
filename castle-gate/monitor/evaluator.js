@@ -14,14 +14,22 @@ const { comparePolicies } = require('./header-policy');
 const { defacementScore } = require('./dom-integrity');
 const { compareDns } = require('./dns-checks');
 const { issuerAuthorizedByCaa } = require('./providers');
+const { evaluateTlsWatch, apexOf } = require('./tls-watch');
+const { evaluateSecurityTxt } = require('./security-txt');
+const { evaluateExposedFiles } = require('./exposed-files');
+const { evaluateMixedContent, evaluateCookies } = require('./page-hygiene');
 
 const PCI = ['PCI DSS 4.0.1 6.4.3', 'PCI DSS 4.0.1 11.6.1'];
-const EXPIRY_TIERS = [[0, 'CRITICAL', 'expired'], [7, 'CRITICAL', '<= 7 days'], [14, 'HIGH', '<= 14 days'], [30, 'MEDIUM', '<= 30 days']];
+const EXPIRY_TIERS = [[0, 'CRITICAL', 'expired'], [7, 'CRITICAL', '<= 7 days'], [14, 'HIGH', '<= 14 days'], [30, 'MEDIUM', '<= 30 days'], [60, 'LOW', '<= 60 days']];
 const HEADER_SEV = { 'content-security-policy': 'HIGH', 'strict-transport-security': 'HIGH', 'x-frame-options': 'HIGH', 'access-control-allow-origin': 'HIGH', 'access-control-allow-credentials': 'HIGH', 'set-cookie': 'HIGH' };
-const CONTROL_COVERED_BY = { 'SEC-01.1': ['tls-expiry', 'tls-invalid', 'tls-weak-crypto', 'site-unreachable'], 'SEC-01.2': ['https-redirect-regression'], 'SEC-02.1': ['header-weakened'], 'SEC-02.2': ['header-weakened'], 'SEC-02.3': ['header-weakened'], 'SEC-02.4': ['header-weakened'], 'SEC-02.5': ['header-weakened'], 'SEC-02.6': ['header-weakened'], 'SEC-05.3': ['header-weakened'] };
+const CONTROL_COVERED_BY = { 'SEC-01.1': ['tls-expiry', 'tls-invalid', 'tls-weak-crypto', 'site-unreachable', 'tls-hostname-mismatch', 'tls-edge-mismatch'], 'SEC-04.3': ['cookie-insecure', 'header-weakened'], 'SEC-05.1': ['exposed-file'], 'SEC-01.2': ['https-redirect-regression'], 'SEC-02.1': ['header-weakened'], 'SEC-02.2': ['header-weakened'], 'SEC-02.3': ['header-weakened'], 'SEC-02.4': ['header-weakened'], 'SEC-02.5': ['header-weakened'], 'SEC-02.6': ['header-weakened'], 'SEC-05.3': ['header-weakened'] };
 
 const daysLeft = (validTo, nowMs) => { const t = Date.parse(validTo); return Number.isFinite(t) ? Math.floor(((t - nowMs) / 86400000) * 10) / 10 : null; };
 const originOf = (u) => { try { return new URL(u).origin; } catch (e) { return null; } };
+const norm = (x) => String(x || '').replace(/\s+/g, ' ').trim().toLowerCase();
+const PAGE_BLANK_MIN_CHARS = 100;
+/** Registrable domain of a URL's host (falls back to the host for non-public names), or null. */
+const domainOfUrl = (u) => { try { const x = new URL(u); return /^https?:$/.test(x.protocol) ? apexOf(x.hostname.toLowerCase()) : null; } catch (e) { return null; } };
 const chainOf = (obs) => (obs.tls.verified && obs.tls.verified.chain) || (obs.tls.unverified && obs.tls.unverified.chain) || [];
 
 function evaluate(base, cur, opts = {}) {
@@ -95,12 +103,41 @@ function evaluate(base, cur, opts = {}) {
     }
     const bd = bp.dom; const cd = cp.dom;
     if (!bd || !cd) continue;
+    let df = null;
     if (bd.normalized_sha256 !== cd.normalized_sha256) {
-      const df = defacementScore(bd, cd);
+      df = defacementScore(bd, cd);
       const sev = df.score >= 60 ? 'CRITICAL' : df.score >= 35 ? 'HIGH' : 'MEDIUM';
       add({ type: df.score >= 35 ? 'possible-defacement' : 'page-changed', severity: sev, subject: path, title: `Content of ${path} changed since the baseline (defacement score ${df.score}/100, text similarity ${df.text_similarity})`, evidence: { baseline_sha256: bd.normalized_sha256, current_sha256: cd.normalized_sha256, ...df, title_before: bd.title, title_now: cd.title }, standards: std, action: 'If no deploy happened, investigate; if it was a deploy, re-baseline.' });
     }
     if (cd.defacement_marker && !bd.defacement_marker) add({ type: 'defacement-marker', severity: 'CRITICAL', subject: path, title: `Defacement phrase "${cd.defacement_marker}" appeared on ${path}`, evidence: { marker: cd.defacement_marker } });
+    // Blanking / soft error page (fields absent in baselines made before they existed: skipped).
+    if (bd.visible_text_length !== undefined && cd.visible_text_length !== undefined) {
+      const bl = bd.visible_text_length; const cl = cd.visible_text_length;
+      const why = [];
+      if (bl > 0 && cl === 0) why.push('the page body is now empty');
+      else if (bl >= PAGE_BLANK_MIN_CHARS && cl < bl * 0.2) why.push(`visible text shrank ${Math.round((1 - cl / bl) * 100)}% (${bl} -> ${cl} characters)`);
+      if (cd.error_page_marker && !bd.error_page_marker) why.push(`a generic error/placeholder page is served ("${cd.error_page_marker}")`);
+      if (why.length) add({ type: 'page-blanked', severity: 'HIGH', subject: path, title: `${path} looks blanked: ${why.join('; ')}`, evidence: { visible_text_before: bl, visible_text_now: cl, error_page_marker: cd.error_page_marker || null, title_before: bd.title, title_now: cd.title }, standards: std, action: 'Check the deploy/hosting status; if nobody published this, treat it as an outage or defacement and restore the approved version.' });
+    }
+    // Identity: title + h1 + og:title replaced at once.
+    if (bd.h1 !== undefined && bd.og_title !== undefined && cd.h1 !== undefined) {
+      const changed = ['title', 'h1', 'og_title'].filter(k => norm(bd[k]) !== norm(cd[k]));
+      if (changed.length === 3) {
+        const score = df ? df.score : 0;
+        add({ type: 'identity-changed', severity: score >= 35 ? 'HIGH' : 'MEDIUM', subject: path, title: `Title, main heading and og:title of ${path} all changed at once${score >= 35 ? ` (defacement score ${score}/100)` : ''}`, evidence: { before: { title: bd.title, h1: bd.h1, og_title: bd.og_title, meta_description: bd.meta_description, og_image: bd.og_image }, now: { title: cd.title, h1: cd.h1, og_title: cd.og_title, meta_description: cd.meta_description, og_image: cd.og_image }, defacement_score: score }, standards: std, action: 'Confirm a rebrand/redeploy happened; otherwise investigate a takeover of the page.' });
+      }
+    }
+    if (bd.favicon !== undefined && cd.favicon !== undefined && bd.favicon !== cd.favicon) add({ type: 'favicon-changed', severity: 'LOW', subject: path, title: `Favicon of ${path} changed: ${bd.favicon || '(none)'} -> ${cd.favicon || '(none)'}`, evidence: { before: bd.favicon, now: cd.favicon } });
+    // Redirects written into the served HTML (meta refresh, location assignments in inline scripts).
+    const pageDomain = domainOfUrl(cp.url) || domainOfUrl(cur.site_url);
+    const bTargets = new Set([].concat(bd.meta_refresh || [], bd.script_redirects || []));
+    for (const [how, list] of [['meta refresh', cd.meta_refresh || []], ['inline script location', cd.script_redirects || []]]) {
+      for (const t of list) {
+        const dd = domainOfUrl(t);
+        if (!dd || dd === pageDomain || bTargets.has(t)) continue;
+        add({ type: 'foreign-redirect', severity: 'CRITICAL', subject: `${path}|${dd}`, title: `${path} now redirects visitors to another domain (${dd}) via ${how}`, evidence: { page: path, mechanism: how, target: t, target_domain: dd, site_domain: pageDomain }, standards: ['OWASP WSTG-CLNT-04', 'SEO spam / malicious redirect injection'], action: 'Remove the injected redirect, find how it got in (CMS plugin, compromised account, build), and re-check the hosting.' });
+      }
+    }
     // scripts
     const bSrc = new Set(bd.scripts.map(s => s.src));
     for (const s of cd.scripts) {
@@ -164,6 +201,33 @@ function evaluate(base, cur, opts = {}) {
     }
   }
 
+  // ---- HTTP redirects of monitored pages to another registrable domain -------------------------
+  if (Array.isArray(cur.redirects)) {
+    const siteDomain = domainOfUrl(cur.site_url);
+    const watched = new Set((base.pages || []).map(p => p.path));
+    const bRedirect = new Map();
+    for (const r of base.redirects || []) for (const u of [].concat((r.hops || []).map(h => h.location), r.blocked ? [r.blocked.url] : [])) { let dd = null; try { dd = u ? domainOfUrl(new URL(u, base.site_url).href) : null; } catch (e) { dd = null; } if (dd) bRedirect.set(`${r.path}|${dd}`, true); }
+    for (const r of cur.redirects) {
+      if (!watched.has(r.path)) continue;
+      const targets = [].concat((r.hops || []).map(h => h.location), r.blocked ? [r.blocked.url] : []).filter(Boolean);
+      const reported = new Set();
+      for (const u of targets) {
+        let abs = null; try { abs = new URL(u, cur.site_url).href; } catch (e) { continue; }
+        const dd = domainOfUrl(abs);
+        if (!dd || dd === siteDomain || reported.has(dd) || bRedirect.has(`${r.path}|${dd}`)) continue;
+        reported.add(dd);
+        add({ type: 'foreign-redirect', severity: 'CRITICAL', subject: `${r.path}|${dd}`, title: `${r.path} now answers an HTTP redirect to another domain (${dd})`, evidence: { page: r.path, mechanism: 'HTTP 3xx', location: abs, target_domain: dd, site_domain: siteDomain, hops: r.hops }, standards: ['OWASP WSTG-CLNT-04', 'SEO spam / malicious redirect injection'], action: 'Check the server/CDN redirect rules and .htaccess for injected rules; if the move was yours, re-baseline.' });
+      }
+    }
+  }
+
+  // ---- Opt-in sensors (each evaluates only what was observed this run) -----------------------
+  evaluateTlsWatch(base, cur, add, { tiers: EXPIRY_TIERS, mainLeaf: chain[0] || null, nowMs });
+  evaluateSecurityTxt(base, cur, add, { nowMs });
+  evaluateExposedFiles(base, cur, add);
+  evaluateMixedContent(cur, add);
+  evaluateCookies(cur, add);
+
   // ---- CQS control regressions not explained by a specific alert -----------------------------
   const types = new Set(alerts.map(a => a.type));
   for (const [id, b] of Object.entries(bC)) {
@@ -211,4 +275,4 @@ function evaluate(base, cur, opts = {}) {
   return alerts;
 }
 
-module.exports = { evaluate, EXPIRY_TIERS };
+module.exports = { evaluate, EXPIRY_TIERS, CONTROL_COVERED_BY };

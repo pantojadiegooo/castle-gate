@@ -327,6 +327,33 @@ function signatureAlgorithmOf(der) {
   } catch (e) { return null; }
 }
 
+/**
+ * Revocation pointers of one certificate, as evidence only (no OCSP/CRL request is ever made):
+ * OCSP responder URLs from Authority Information Access and the first URIs of the CRL Distribution
+ * Points extension (OID 2.5.29.31), read from the DER without a full ASN.1 parser.
+ */
+function revocationFacts(c) {
+  const ocsp = [];
+  const ia = c && c.infoAccess;
+  if (ia && typeof ia === 'object') for (const [k, v] of Object.entries(ia)) if (/^OCSP\b/i.test(k)) for (const u of [].concat(v)) if (ocsp.length < 3) ocsp.push(String(u).slice(0, 200));
+  const crl = [];
+  const der = c && c.raw;
+  if (Buffer.isBuffer(der)) {
+    const at = der.indexOf(Buffer.from([0x06, 0x03, 0x55, 0x1d, 0x1f]));
+    if (at !== -1) {
+      const win = der.subarray(at, Math.min(der.length, at + 600));
+      for (let i = 0; i + 1 < win.length && crl.length < 3; i++) {
+        if (win[i] !== 0x86) continue; // [6] IMPLICIT IA5String uniformResourceIdentifier
+        const len = win[i + 1];
+        if (len < 8 || len > 0x7f || i + 2 + len > win.length) continue;
+        const s = win.subarray(i + 2, i + 2 + len).toString('latin1');
+        if (/^(https?|ldap):\/\/[\x21-\x7e]+$/i.test(s)) { crl.push(s.slice(0, 200)); i += 1 + len; }
+      }
+    }
+  }
+  return { has_ocsp_url: ocsp.length > 0, ocsp_urls: ocsp, has_crl_url: crl.length > 0, crl_urls: crl };
+}
+
 /** Per-certificate facts of the presented chain (leaf first): key type/size, signature algorithm, validity, SPKI pin. */
 function chainFacts(cert) {
   const out = [];
@@ -347,7 +374,8 @@ function chainFacts(cert) {
     out.push({
       subject: certFacts(c).subject, issuer: certFacts(c).issuer, valid_from: c.valid_from || null, valid_to: c.valid_to || null,
       fingerprint_sha256: c.fingerprint256, serial_number: c.serialNumber || null, key_type: keyType, key_bits: keyBits, key_curve: curve,
-      spki_sha256: spki, signature_algorithm: sig ? (sig.name || sig.oid) : null, self_signed: c.issuerCertificate === c || (c.issuerCertificate && c.issuerCertificate.fingerprint256 === c.fingerprint256) || false
+      spki_sha256: spki, signature_algorithm: sig ? (sig.name || sig.oid) : null, self_signed: c.issuerCertificate === c || (c.issuerCertificate && c.issuerCertificate.fingerprint256 === c.fingerprint256) || false,
+      subjectaltname: c.subjectaltname || null, revocation: revocationFacts(c)
     });
   }
   return out;
@@ -1084,7 +1112,7 @@ module.exports = {
   internals: Object.freeze({
     makeContext, reserve, tlsHandshake, fetchOnce, fetchPage, inspectLocation, headerValues, metaCsp,
     discoverSitemapPaths, sameOriginPath, evaluateTls, evaluatePlainHttp, evaluatePageCsp, evaluatePageFrame,
-    headerCheck, aggregatePages, evaluateVersionDisclosure, errorRecord, chainFacts, signatureAlgorithmOf,
+    headerCheck, aggregatePages, evaluateVersionDisclosure, errorRecord, chainFacts, signatureAlgorithmOf, revocationFacts,
     readLiveCa, toolVersion, MAX_EXTRA_PATHS, MAX_REDIRECT_HOPS, MAX_BODY_BYTES
   })
 };

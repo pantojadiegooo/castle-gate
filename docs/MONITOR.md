@@ -39,7 +39,8 @@ Common flags: `--ca <pem>` (added to the default trust), `--http-port`, `--dns-s
 `monitor-config.json` (signed into the baseline): `max_pages`, `extra_paths`, `payment_paths`
 (PCI scope: stricter severities), `volatile_patterns` (regexes normalized before hashing),
 `csrf_field_names`, `script_justifications` (`{url-or-origin: why}` for the PCI 6.4.3 inventory),
-`allowed_cert_issuers`, `subdomains`, `max_resources`.
+`allowed_cert_issuers`, `subdomains`, `max_resources`, and the opt-in sensors below
+(`tls_all_hosts`, `tls_each_ip`, `check_security_txt`, `check_exposed_files`; all `false` by default).
 
 Offline intel directory: OSV records as OSV.dev publishes them (unzip
 `osv-vulnerabilities/npm/all.zip`, or a clone of `github/advisory-database`, whose files are OSV
@@ -88,11 +89,107 @@ entry. Fixture format (`--rdap-fixture`): `{ "bootstrap": <IANA dns.json>, "rdap
 <RDAP domain> }, "dns": { "MX <name>": [...], "TXT <name>": [[...]] }, "mta_sts_policies":
 { "<domain>": "<policy text>" } }`. Response-time SLO and the client panel: docs/PANEL.md.
 
+## Extra sensors
+
+The sensors that add requests are **off by default**; turn them on in `monitor-config.json` (it is
+signed into the baseline, so the baseline and every run use the same set). Every request they make
+counts against the run's shared budget (`--max-requests`, default 45), per-request timeout and
+total deadline, and runs after the pages and scripts, so the core observation is never starved.
+A check that could not run (budget/deadline exhausted, network error, DNS skipped, TLS identity
+of the site not validated) is written to `coverage.<sensor>` as `UNEXECUTED` or `PARTIAL` and
+raises no alert: it never reads as a pass. Raise `--max-requests` (for example to 80) when you
+enable all of them.
+
+```json
+{ "tls_all_hosts": true, "tls_each_ip": true, "check_security_txt": true, "check_exposed_files": true,
+  "subdomains": ["tienda.cliente.com.mx"] }
+```
+
+### Certificates on every host and edge (`tls_all_hosts`, `tls_each_ip`)
+
+- `tls_all_hosts`: one TLS handshake (SNI, no HTTP request) to the registrable domain, its `www.`
+  variant and every `subdomains` entry (site host excluded, max 12). Per host:
+  `tls-expiry` (same tiers as the main host, subject `host:<name>`), `tls-invalid` HIGH (chain does
+  not validate), `tls-hostname-mismatch` HIGH (the certificate's SAN does not cover the name). A
+  host serving the same certificate as the main host is not alerted twice for expiry; a name that
+  does not resolve is N/A.
+- `tls_each_ip`: one handshake per A/AAAA address of the site host taken from the DNS snapshot
+  (max 6), SNI = site host. `tls-edge-mismatch` HIGH when an edge serves a different leaf than the
+  main one **and** it is expired, untrusted, does not cover the name, or comes from another issuer;
+  `tls-expiry` per edge (subject `edge:<ip>`). A staggered renewal (different leaf, same issuer,
+  valid) is only recorded. Needs DNS (`--skip dns` makes it UNEXECUTED).
+- Expiry tiers for every certificate: 60 / 30 / 14 / 7 days / expired = LOW / MEDIUM / HIGH /
+  CRITICAL / CRITICAL (the 60-day LOW tier applies to the main host too).
+- Revocation: the OCSP responder and CRL distribution point URLs of each certificate are recorded
+  in the chain facts (`revocation`) as evidence. No OCSP or CRL request is ever made.
+
+### Defacement extensions (always on: computed from the page already fetched)
+
+Per page the observation keeps title, meta description, `og:title`, `og:image`, favicon, first
+`<h1>`, visible text length (script/style excluded), a generic error/placeholder page marker,
+`location` redirects written in inline scripts and plain-http media references.
+
+| Alert | Severity | When |
+|---|---|---|
+| `page-blanked` | HIGH | visible text shrinks > 80 % (baseline ≥ 100 characters), the body becomes empty, or a generic error/placeholder page (`503 Service Unavailable`, `Account Suspended`, `Welcome to nginx!`, …) appears with a 2xx |
+| `identity-changed` | MEDIUM, HIGH with defacement score ≥ 35 | title **and** h1 **and** og:title all change at once |
+| `foreign-redirect` | CRITICAL | a monitored page now redirects to another registrable domain: meta refresh, a `location=`/`location.replace()` in an inline script, or an HTTP 3xx seen by the observer (www ↔ apex of the same domain is not foreign) |
+| `favicon-changed` | LOW | the favicon URL changed |
+| `defacement-marker` | CRITICAL | marker phrases, now also in Spanish and Portuguese: "hackeado/hackeada por", "este sitio ha sido hackeado", "este site foi hackeado", "site/sitio invadido por", "security breached by", "your site has been owned", a title/h1 that is only "Sitio hackeado"/"Hacked" |
+
+Marker tradeoff: only the *signature* forms defacers write are matched ("… by/por <who>", "THIS
+site has been hacked", a bare banner heading). Pages that talk *about* hacking ("How to know if
+your site was hacked", "Qué hacer si tu sitio fue hackeado", "Sitio hackeado: guía") do not match;
+"invadido por" only counts after sitio/site/sistema/servidor, so "el jardín fue invadido por
+hormigas" stays quiet. The bare "hacked by" signature still matches inside prose; a marker alerts
+only when it was absent from the baseline, and the text-similarity score still catches a
+defacement with unusual wording.
+
+### security.txt (`check_security_txt`, RFC 9116)
+
+One GET of `/.well-known/security.txt` (same-host redirects only). It counts as published only if
+the answer is not an HTML page (catch-all routes) and carries RFC 9116 fields. Stored: contacts,
+Expires, PGP-signed or not, RFC problems, body SHA-256.
+
+| Alert | Severity |
+|---|---|
+| `security-txt-missing` | INFO (posture); LOW if it was published at baseline |
+| `security-txt-expired` (Expires in the past) | MEDIUM |
+| `security-txt-expiring` (≤ 30 days) | LOW |
+| `security-txt-changed` (Contact set differs from the baseline) | MEDIUM |
+
+A network error, budget exhaustion or a 5xx is UNEXECUTED, not "missing".
+
+### Exposed sensitive files (`check_exposed_files`)
+
+One GET each (no redirect followed) of `/.env`, `/.git/HEAD`, `/.aws/credentials`,
+`/wp-config.php.bak`, `/.svn/entries`, `/backup.zip`, `/phpinfo.php`, `/server-status`, `/.DS_Store`
+and `<script>.map` for up to 3 same-origin scripts in the DOM. `exposed-file` is raised **only when
+the body matches a content signature** for that file type (`KEY=VALUE` lines for `.env`,
+`ref: refs/…` for `.git/HEAD`, `PK\x03\x04` for zip, a v3 source-map JSON, …; the `.env`, `.git/HEAD`,
+zip, `.DS_Store` and server-status signatures are Castle Hunter's own). A 200 status alone never
+alerts (single-page apps answer 200 for every path). The body is never stored: only path, status,
+length, SHA-256 of the first 4 KB and the signature name. Severity follows what the file gives
+away: CRITICAL for `.env`, `.git`, `.svn`, AWS credentials, `wp-config` backups and archives; HIGH
+`phpinfo`; MEDIUM `server-status` and source maps; LOW `.DS_Store`.
+
+### Mixed content and cookie flags (always on: no extra request)
+
+- `mixed-content`: an https page that frames (`iframe`/`embed`/`object`) or posts a form to plain
+  `http://` ⇒ HIGH; `img`/`audio`/`video`/`source` over http ⇒ MEDIUM. Scripts and stylesheets over
+  http were already alerted HIGH from the resource list.
+- `cookie-insecure` MEDIUM: a cookie set by the home response without `Secure` (https), a
+  session-looking cookie (`sess`, `sid`, `auth`, `token`, `jwt`, `login`, `remember`) without
+  `HttpOnly`, or any cookie without `SameSite`. Only cookie names and flags are stored, never values.
+
+CQS mapping (a CQS regression explained by these alerts is not re-reported): `tls-hostname-mismatch`,
+`tls-edge-mismatch` → SEC-01.1; `cookie-insecure` → SEC-04.3; `exposed-file` → SEC-05.1.
+
 ## What the usual tools cover vs. what this does
 
 | Area | Usual monitors | Castle Gate monitor |
 |---|---|---|
-| Uptime / TLS | up/down, expiry at N days | 30/14/7-day/expired tiers for leaf **and intermediates**, key size, signature algorithm (DER-parsed), fingerprint + SPKI pin vs baseline (renewal vs new key vs new issuer), CAA-consistency of the new issuer |
+| Uptime / TLS | up/down, expiry at N days | 60/30/14/7-day/expired tiers for leaf **and intermediates** (opt-in: every watched hostname and every DNS edge), key size, signature algorithm (DER-parsed), fingerprint + SPKI pin vs baseline (renewal vs new key vs new issuer), CAA-consistency of the new issuer |
 | Headers (Observatory / securityheaders) | a grade | structured **policy diff** vs signed baseline: every CSP directive/source, HSTS max-age/flags, XFO, Referrer-Policy, Permissions-Policy allowlists, COOP/COEP/CORP, CORS, cookie Secure/HttpOnly/SameSite, version disclosure; weakening ⇒ alert, strengthening ⇒ info; CQS SEC-0x verdicts re-evaluated with the same validators as `scan --live` |
 | Change / defacement | page hash or screenshot diff | normalized DOM hash (nonces, CSRF tokens, timestamps, custom patterns removed), text-shingle similarity + title + markers ⇒ defacement score 0–100 |
 | Client-side / Magecart (PCI DSS 4.0.1 6.4.3, 11.6.1) | script list | script inventory with justifications, new third-party origins, new inline scripts (CSP-style hashes), inline handlers / `javascript:` URLs, iframes, **form action origins (form-jacking)**, `<base href>`, meta refresh, SRI removed, **SRI verified by fetching and hashing** every script/stylesheet (first and third party), content pinning of un-SRI'd resources, mixed content |

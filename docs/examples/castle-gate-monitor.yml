@@ -77,6 +77,13 @@ jobs:
             --alerts-out .castle-monitor/alerts.json
             # --notify-webhook "$CASTLE_GATE_WEBHOOK_URL"   # opt-in; secret CASTLE_GATE_WEBHOOK_SECRET signs the payload
             # --ct crtsh                                    # opt-in Certificate Transparency lookup
+            # --max-requests 80                             # raise the budget when the opt-in sensors below are on
+        # Opt-in sensors live in the monitor config signed into the baseline (castle-gate monitor
+        # baseline --config monitor-config.json), not in this command line. All default to false:
+        #   "tls_all_hosts": true,        # certificate of apex, www. and every subdomain
+        #   "tls_each_ip": true,          # certificate of every A/AAAA edge of the site host
+        #   "check_security_txt": true,   # RFC 9116 /.well-known/security.txt
+        #   "check_exposed_files": true   # .env, .git/HEAD, backups... (content signatures only)
         # Blocklist check runs only if one of these secrets exists (otherwise UNEXECUTED, never PASS):
         # env:
         #   CASTLE_GATE_WEB_RISK_API_KEY: ${{ secrets.CASTLE_GATE_WEB_RISK_API_KEY }}

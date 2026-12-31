@@ -22,7 +22,39 @@ const DEFAULT_VOLATILE = [
   '"buildId"\\s*:\\s*"[^"]*"'
 ];
 const SPAM_RE = /\b(casino|poker|slot ?gacor|slot online|situs slot|judi|togel|sbobet|sportsbook|bet365|viagra|cialis|levitra|kamagra|online pharmacy|payday loans?|replica (?:watches|bags)|porn|xxx|escort service|hentai|cheap (?:ugg|jordans|louis vuitton)|bitcoin doubler)\b/i;
-const DEFACE_RE = /(hacked by|defaced by|h[a4]ck[e3]d by|pwned by|greetz|this (?:site|website) (?:has been|was) hacked|owned by [^.\n]{0,30}(?:team|crew|army|cyber))/i;
+/**
+ * Defacement marker phrases (English, Spanish, Portuguese), matched on the lower-cased title + body
+ * text. Tradeoff: only SIGNATURE forms defacers actually write are listed: "<verb> by/por <who>"
+ * and "THIS site has been hacked". Descriptive phrases a security blog or agency writes ("how to
+ * know if your site was hacked", "qué hacer si tu sitio fue hackeado", "sitio hackeado: guía")
+ * do not match, so a page ABOUT hacking is not flagged; the price is that an unusual defacement
+ * wording is missed by this check (the text-similarity defacement score still sees the change).
+ * A marker only alerts when it was absent at baseline, so an existing post quoting one is quiet.
+ */
+const DEFACE_RE = new RegExp('(' + [
+  'hacked by', 'defaced by', 'h[a4]ck[e3]d by', 'pwned by', 'greetz',
+  'this (?:site|website|page|server) (?:has been|was|is|got) (?:hacked|defaced|pwned|owned)',
+  'owned by [^.\\n]{0,30}(?:team|crew|army|cyber)',
+  'security (?:has been |was )?breached by',
+  'your (?:site|website|server|system|security) (?:has been|was|is|got) (?:owned|pwned)',
+  // Spanish / Portuguese signature forms
+  '(?:hackead|jaquead|defacead)[oa]s? (?:por|pelo|pela)\\b',
+  '(?:este|esta|this) (?:sitio|site|p[aá]gina|web|servidor)(?: web)? (?:ha sido|fue|foi|est[aá]|esta) (?:hackead[oa]|jaquead[oa]|invadid[oa]|defacead[oa])',
+  '(?:sitio|site|sistema|servidor|p[aá]gina|web) (?:(?:ha sido|fue|foi|est[aá]) )?invadid[oa] (?:por|pelo|pela)\\b',
+  'seguran[çc]a (?:foi )?violada por'
+].join('|') + ')', 'i');
+/** A whole title or h1 that is nothing but a defacement banner ("Sitio hackeado", "Hacked!!!"). */
+const DEFACE_HEADING_RE = /^[\s¡!.:\-]*(?:hacked|defaced|pwned|owned|sitio hackeado|site hackeado|site invadido|p[aá]gina hackeada|hackeado|hackeada|jaqueado)[\s!.:\-]*$/i;
+/** Generic server / hosting error pages served instead of the site (soft errors answering 2xx). */
+const ERROR_PAGE_RE = new RegExp('^(?:' + [
+  "(?:error\\s*)?[45]\\d\\d(?:\\s*[-:|\u2013]?\\s*(?:error|not found|forbidden|unauthorized|bad request|(?:internal )?server error|bad gateway|service (?:temporarily )?unavailable|gateway time-?out|p[a\u00e1]gina no encontrada|no encontrad[ao]))?",
+  "(?:page |p[a\u00e1]gina )?not found|p[a\u00e1]gina no encontrada|internal server error|bad gateway|service (?:temporarily )?unavailable|gateway time-?out|application error",
+  "site not found|deployment not found|account suspended|cuenta suspendida|this account has been suspended",
+  "default web site page|welcome to nginx!?|apache2 (?:ubuntu|debian) default page(?:: it works)?|it works!?|index of /.*",
+  "there isn't a github pages site here\\.?|domain (?:is )?(?:for sale|parked)|este dominio (?:est[a\u00e1] )?(?:en venta|estacionado)"
+].join('|') + ')\\s*$', 'i');
+const SCRIPT_REDIRECT_RE = /(?:(?:window|document|top|self|parent)\.)?location(?:\.href)?\s*=\s*['"`](https?:\/\/[^'"`\s]{1,300})['"`]|location\.(?:replace|assign)\(\s*['"`](https?:\/\/[^'"`\s]{1,300})['"`]/gi;
+const MAX_HTTP_REFS = 50;
 const HIDDEN_STYLE_RE = /display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0(?:px|em|rem)?\s*(?:;|$|!)|(?:left|top|text-indent|margin-left)\s*:\s*-\d{3,}(?:px|em)|opacity\s*:\s*0(?:\.0+)?\s*(?:;|$|!)|(?:width|height)\s*:\s*[01]px[^;]*;[^"]*overflow\s*:\s*hidden|clip\s*:\s*rect\(\s*0/i;
 const MAX_LINKS = 3000;
 const MAX_SHINGLES = 1500;
@@ -70,12 +102,18 @@ function extractDom(html, pageUrl, config = {}) {
 
   const scripts = [];
   const inline = [];
+  const scriptRedirects = [];
   for (const s of doc.querySelectorAll('script')) {
     const type = (s.getAttribute('type') || 'text/javascript').toLowerCase();
     if (s.hasAttribute('src')) {
       scripts.push({ src: abs(s.getAttribute('src')), integrity: s.getAttribute('integrity') || null, crossorigin: s.getAttribute('crossorigin'), type });
     } else {
       const code = s.textContent || '';
+      if (!/json|importmap|speculationrules|template/.test(type)) {
+        SCRIPT_REDIRECT_RE.lastIndex = 0;
+        let mm;
+        while ((mm = SCRIPT_REDIRECT_RE.exec(code)) !== null && scriptRedirects.length < 10) { const u = abs(mm[1] || mm[2]); if (u && !scriptRedirects.includes(u)) scriptRedirects.push(u); }
+      }
       inline.push({ hash: `sha256-${sha256b64(code)}`, type, bytes: Buffer.byteLength(code), preview: code.replace(/\s+/g, ' ').trim().slice(0, 120) });
     }
   }
@@ -130,7 +168,33 @@ function extractDom(html, pageUrl, config = {}) {
   const spamG = new RegExp(SPAM_RE.source, 'gi');
   let m;
   while ((m = spamG.exec(`${title} ${bodyText}`)) !== null && spamVisible.size < 20) spamVisible.add(m[1].toLowerCase());
-  const deface = DEFACE_RE.exec(`${title} ${bodyText}`);
+  // Page identity and visible text (what a visitor sees), for blanking / identity-change alerts.
+  const metaContent = (sel) => { const el = doc.querySelector(sel); const v = el && el.getAttribute('content'); return v ? v.replace(/\s+/g, ' ').trim().slice(0, 300) : null; };
+  const h1El = doc.querySelector('h1');
+  const h1 = h1El ? (h1El.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 300) : null;
+  const iconEl = doc.querySelector('link[rel~="icon" i]');
+  const ogImage = metaContent('meta[property="og:image" i]');
+  let visibleText = 0;
+  if (doc.body) {
+    const walker = doc.createTreeWalker(doc.body, win.NodeFilter.SHOW_TEXT);
+    for (let t = walker.nextNode(); t; t = walker.nextNode()) {
+      let skip = false;
+      for (let p = t.parentElement; p && p !== doc.body.parentElement; p = p.parentElement) if (/^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/.test(p.tagName)) { skip = true; break; }
+      if (!skip) visibleText += (t.nodeValue || '').replace(/\s+/g, ' ').trim().length;
+    }
+  }
+  const errorMarker = [title, h1].map(x => (x || '').trim()).find(x => x && ERROR_PAGE_RE.test(x)) || null;
+  const httpRefs = [];
+  for (const el of doc.querySelectorAll('img[src], audio[src], video[src], source[src], track[src], input[type="image" i][src], video[poster]')) {
+    for (const a of ['src', 'poster']) {
+      const v = el.getAttribute(a);
+      if (!v || !/^\s*http:\/\//i.test(v) || httpRefs.length >= MAX_HTTP_REFS) continue;
+      const u = abs(v.trim());
+      if (u && !httpRefs.some(r => r.url === u)) httpRefs.push({ tag: el.tagName.toLowerCase(), url: u });
+    }
+  }
+  let deface = DEFACE_RE.exec(`${title} ${bodyText}`);
+  if (!deface) { const hd = [title, h1].find(x => x && DEFACE_HEADING_RE.test(x)); if (hd) deface = [hd, hd.replace(/[\s¡!.:\-]+/g, ' ').trim()]; }
 
   // Normalized hash: drop volatile attributes/tokens, then serialize.
   const csrfNames = new Set((config.csrf_field_names || DEFAULT_CSRF_NAMES).map(s => s.toLowerCase()));
@@ -162,7 +226,16 @@ function extractDom(html, pageUrl, config = {}) {
     outbound_domains: Array.from(outbound).sort(),
     hidden_links: hiddenLinks.slice(0, 50),
     spam_keywords: Array.from(spamVisible).sort(),
-    defacement_marker: deface ? deface[1].toLowerCase() : null
+    defacement_marker: deface ? deface[1].toLowerCase() : null,
+    meta_description: metaContent('meta[name="description" i]'),
+    og_title: metaContent('meta[property="og:title" i]'),
+    og_image: ogImage ? abs(ogImage) : null,
+    favicon: iconEl && iconEl.getAttribute('href') ? abs(iconEl.getAttribute('href')) : null,
+    h1,
+    visible_text_length: visibleText,
+    error_page_marker: errorMarker ? errorMarker.slice(0, 120) : null,
+    script_redirects: scriptRedirects,
+    http_subresources: httpRefs
   };
 }
 
@@ -184,4 +257,4 @@ function defacementScore(base, cur) {
   return { score: Math.min(100, Math.round(score)), text_similarity: Math.round(sim * 1000) / 1000 };
 }
 
-module.exports = { extractDom, defacementScore, jaccard, SPAM_RE, DEFAULT_CSRF_NAMES, DEFAULT_VOLATILE, originOf, hostOf };
+module.exports = { extractDom, defacementScore, jaccard, SPAM_RE, DEFACE_RE, DEFACE_HEADING_RE, ERROR_PAGE_RE, DEFAULT_CSRF_NAMES, DEFAULT_VOLATILE, originOf, hostOf };

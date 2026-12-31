@@ -17,6 +17,9 @@ const { extractPolicy, postureScore } = require('./header-policy');
 const { extractDom } = require('./dom-integrity');
 const { snapshotDns } = require('./dns-checks');
 const { bodyMarker, providerFor } = require('./takeover-fingerprints');
+const { observeTlsHosts, observeTlsEdges } = require('./tls-watch');
+const { observeSecurityTxt } = require('./security-txt');
+const { observeExposedFiles } = require('./exposed-files');
 
 const I = live.internals;
 const OBS_SCHEMA = 'castle-gate/monitor-observation/v1';
@@ -33,8 +36,14 @@ const DEFAULT_CONFIG = Object.freeze({
   script_justifications: {},
   allowed_cert_issuers: [],
   subdomains: [],
-  max_resources: 15
+  max_resources: 15,
+  // Opt-in sensors that add network requests (all within the shared request budget/deadline).
+  tls_all_hosts: false,
+  tls_each_ip: false,
+  check_security_txt: false,
+  check_exposed_files: false
 });
+const BOOLEAN_KEYS = ['tls_all_hosts', 'tls_each_ip', 'check_security_txt', 'check_exposed_files'];
 
 function normalizeConfig(cfg = {}) {
   const c = { ...DEFAULT_CONFIG, ...(cfg || {}) };
@@ -47,6 +56,7 @@ function normalizeConfig(cfg = {}) {
   c.payment_paths = c.payment_paths.map(p => live.normalizeLivePath(p));
   for (const p of c.volatile_patterns) new RegExp(p); // throws on invalid
   for (const s of c.subdomains) if (!/^[a-z0-9]([a-z0-9-]{0,62}\.)+[a-z]{2,63}$/i.test(s)) throw new Error(`invalid subdomain "${s}"`);
+  for (const k of BOOLEAN_KEYS) if (typeof c[k] !== 'boolean') throw new Error(`${k} must be true or false`);
   if (typeof c.script_justifications !== 'object' || Array.isArray(c.script_justifications)) throw new Error('script_justifications must be an object {url-or-origin: justification}');
   return c;
 }
@@ -110,11 +120,23 @@ async function observeSite(opts) {
 
   const pages = [];
   const resources = [];
+  const redirects = [];
   let homeBody = null;
+  // Redirects seen while fetching monitored pages (evidence for foreign-redirect; nothing is followed off-host).
+  const noteRedirects = (p, r) => {
+    if (!r || (!(r.hops || []).length && !r.redirect_blocked)) return;
+    redirects.push({
+      path: p,
+      hops: (r.hops || []).map(h => ({ status: h.status, location: h.location ? String(h.location).slice(0, 300) : null })),
+      final_url: r.entry && r.entry.url ? r.entry.url : null,
+      blocked: r.redirect_blocked ? { reason: String(r.redirect_blocked.reason || '').slice(0, 300), url: r.redirect_blocked.url ? String(r.redirect_blocked.url).slice(0, 300) : null, cross_host: !!r.redirect_blocked.cross_host } : null
+    });
+  };
   if (!tlsTrusted) {
     coverage.pages = 'UNEXECUTED: TLS identity did not validate (responses from an unauthenticated endpoint prove nothing)';
   } else {
     const home = await I.fetchPage(ctx, homePath, 'home');
+    noteRedirects(homePath, home);
     const paths = [homePath];
     const ok = (r) => r.entry && !r.entry.error && r.entry.status >= 200 && r.entry.status < 300 && !r.redirect_blocked && r.body;
     const fetched = [];
@@ -130,6 +152,7 @@ async function observeSite(opts) {
         if (paths.includes(p)) continue;
         paths.push(p);
         const r = await I.fetchPage(ctx, p, `page ${p}`);
+        noteRedirects(p, r);
         if (ok(r)) fetched.push({ path: p, r });
         else notes.push(`${p}: not observed (${r.entry && r.entry.error ? r.entry.error.code : r.redirect_blocked ? r.redirect_blocked.reason : `status ${r.entry && r.entry.status}`})`);
       }
@@ -222,6 +245,20 @@ async function observeSite(opts) {
     }
   }
 
+  // Opt-in sensors (each bounded by the shared budget; a check that could not run is UNEXECUTED).
+  const extra = {};
+  if (config.tls_all_hosts) { const t = await observeTlsHosts(ctx, opts, config); extra.tls_hosts = t.observation; coverage.tls_hosts = t.coverage; }
+  if (config.tls_each_ip) { const t = await observeTlsEdges(ctx, opts, dnsSnap); extra.tls_edges = t.observation; coverage.tls_edges = t.coverage; }
+  const untrusted = 'UNEXECUTED: TLS identity did not validate';
+  if (config.check_security_txt) {
+    if (tlsTrusted) { const t = await observeSecurityTxt(ctx); extra.security_txt = t.observation; coverage.security_txt = t.coverage; }
+    else { extra.security_txt = { status: 'UNEXECUTED', reason: untrusted }; coverage.security_txt = untrusted; }
+  }
+  if (config.check_exposed_files) {
+    if (tlsTrusted) { const t = await observeExposedFiles(ctx, pages); extra.exposed_files = t.observation; coverage.exposed_files = t.coverage; }
+    else { extra.exposed_files = { status: 'UNEXECUTED', reason: untrusted, checks: [] }; coverage.exposed_files = untrusted; }
+  }
+
   // Certificate Transparency (pluggable)
   let ct = { status: 'UNEXECUTED', reason: 'no CT provider configured (--ct crtsh | --ct-fixture <file>)' };
   if (opts.ctProvider && !skip.has('ct')) {
@@ -271,11 +308,13 @@ async function observeSite(opts) {
     tls: { verified: pickHs(hs), unverified: pickHs(rawHs) },
     cqs_controls: Object.fromEntries(Object.entries(controls).map(([k, v]) => [k, trimControl(v)])),
     pages,
+    redirects,
     resources,
     script_inventory: Array.from(invMap.values()).sort((a, b) => a.ref.localeCompare(b.ref)),
     dns: dnsSnap,
     ct,
     blocklist,
+    ...extra,
     coverage,
     notes,
     requests: ctx.log.filter(e => e.kind === 'http').map(e => ({ label: e.label, url: e.url, status: e.status || null, started_at: e.started_at, duration_ms: e.duration_ms, body_sha256: e.body_sha256 || null, error: e.error ? e.error.code : null }))
