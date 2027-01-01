@@ -11,6 +11,9 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const { runCli, parseArgs } = require('../castle-gate/cli/bin');
+const gate = require('../castle-gate/index');
+const helpers = require('./helpers/complete-evidence.cjs');
+const { writeSignedPackage } = require('./helpers/reevaluation-package.cjs');
 
 describe('Castle Gate — CLI Reevaluation & Offline Integration', () => {
 
@@ -58,20 +61,16 @@ describe('Castle Gate — CLI Reevaluation & Offline Integration', () => {
     };
     fs.writeFileSync(path.join(intelDir, 'cisa-kev.json'), JSON.stringify(mockKev));
 
-    // 2. Create evidence package that was previously PASSED but contains CVE-2026-9999
-    const packagePath = path.join(tmpDir, 'evidence-pkg.json');
-    const mockPackage = {
+    // 2. Create a SIGNED reevaluation package (as written by `scan --key`) that previously
+    //    PASSED with complete evidence but contains CVE-2026-9999 (not yet in KEV at scan time).
+    //    The package's own policy is ignored: policy comes only from the operator --level.
+    const keys = gate.generateKeyPair();
+    const pubPath = path.join(tmpDir, 'operator-public.pem');
+    fs.writeFileSync(pubPath, keys.publicKeyPem);
+    const packagePath = path.join(tmpDir, 'reevaluation-package.json');
+    writeSignedPackage(packagePath, keys.privateKeyPem, {
       package_id: 'EVP-20260905-SAMPLE',
-      gate_state: 'PASSED',
-      policy_applied: {
-        rules: {
-          supply_chain_rules: {
-            block_cisa_kev_active: true,
-            max_p1_cves: 0
-          }
-        }
-      },
-      supply_chain_evidence: {
+      supply_chain_evidence: helpers.completeSupplyChainEvidence({
         vulnerabilities: [
           {
             id: 'CVE-2026-9999',
@@ -81,18 +80,41 @@ describe('Castle Gate — CLI Reevaluation & Offline Integration', () => {
             risk_priority: { score: 55.0, category: 'P3_MEDIUM' }
           }
         ]
-      }
-    };
-    fs.writeFileSync(packagePath, JSON.stringify(mockPackage));
+      })
+    });
 
-    // 3. Execute reevaluate command
-    const exitCode = await runCli([
-      'reevaluate',
-      '--package', packagePath,
-      '--offline',
-      '--intel-dir', intelDir,
-      '--json'
-    ]);
+    // Sanity: before the zero-day enters KEV (empty catalog), the same signed package passes.
+    const emptyIntel = path.join(tmpDir, 'intel-empty');
+    fs.mkdirSync(emptyIntel, { recursive: true });
+    fs.writeFileSync(path.join(emptyIntel, 'cisa-kev.json'), JSON.stringify({ title: 'CISA KEV', vulnerabilities: [] }));
+    const quiet = console.log;
+    const quietErr = console.error;
+    console.log = () => {};
+    console.error = () => {};
+    let before;
+    let exitCode;
+    try {
+      before = await runCli([
+        'reevaluate', '--package', packagePath, '--level', 'C1', '--key', pubPath,
+        '--offline', '--intel-dir', emptyIntel, '--json'
+      ]);
+
+      // 3. Execute reevaluate command with the KEV snapshot that now lists the CVE
+      exitCode = await runCli([
+        'reevaluate',
+        '--package', packagePath,
+        '--level', 'C1',
+        '--key', pubPath,
+        '--block-kev',
+        '--offline',
+        '--intel-dir', intelDir,
+        '--json'
+      ]);
+    } finally {
+      console.log = quiet;
+      console.error = quietErr;
+    }
+    assert.strictEqual(before, 0);
 
     // Should return 1 because the package is now BLOCKED by the new active KEV zero-day!
     assert.strictEqual(exitCode, 1);
@@ -101,7 +123,9 @@ describe('Castle Gate — CLI Reevaluation & Offline Integration', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('should return 0 when reevaluating a clean package without violations', async () => {
+  // Fail closed: this package carries no CQS result and no scan-integrity evidence, so it can
+  // no longer be authorized by reevaluation (previously an empty package defaulted to PASS).
+  it('should not authorize reevaluation of a package without complete CQS and scan evidence', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'castle-gate-reeval-clean-'));
     const packagePath = path.join(tmpDir, 'evidence-pkg-clean.json');
     const mockPackage = {
@@ -128,7 +152,7 @@ describe('Castle Gate — CLI Reevaluation & Offline Integration', () => {
       '--json'
     ]);
 
-    assert.strictEqual(exitCode, 0);
+    assert.notStrictEqual(exitCode, 0);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 });

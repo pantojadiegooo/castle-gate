@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://grupocastillo.lat/castle-gate/schemas/monitor-state/v1",
+  "title": "Castle Gate monitor state (input to the seal authority)",
+  "description": "Latest signed monitoring summary for ONE site. Produced by castle-gate/monitor; the seal authority verifies integrity.signature with the operator's monitor public key and never trusts an unsigned state.",
+  "type": "object",
+  "required": ["schema", "site", "generated_at", "latest_observation", "open_alerts", "latest_gate_decision", "integrity"],
+  "properties": {
+    "schema": { "const": "castle-gate/monitor-state/v1" },
+    "site": { "type": "string", "pattern": "^https://[a-z0-9.-]+(:[0-9]+)?$", "description": "Exact https origin." },
+    "generated_at": { "type": "string", "format": "date-time" },
+    "latest_observation": {
+      "type": "object",
+      "required": ["hash", "observed_at"],
+      "properties": {
+        "hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$", "description": "Hash of the latest observation record (head of the monitor's hash chain)." },
+        "observed_at": { "type": "string", "format": "date-time" },
+        "availability": { "type": "object", "required": ["up"], "properties": { "up": { "type": "boolean" }, "status_code": { "type": "integer" } } },
+        "tls": { "type": ["object", "null"], "required": ["valid_to"], "properties": { "valid_to": { "type": "string", "format": "date-time" } } }
+      }
+    },
+    "open_alerts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "severity"],
+        "properties": {
+          "id": { "type": "string" },
+          "severity": { "enum": ["critical", "high", "medium", "low"] },
+          "title": { "type": "string" },
+          "opened_at": { "type": "string", "format": "date-time" }
+        }
+      }
+    },
+    "latest_gate_decision": {
+      "type": ["object", "null"],
+      "required": ["gate_state", "decided_at", "commit"],
+      "properties": {
+        "gate_state": { "type": "string", "description": "PASSED, BLOCKED, REQUIRES_REMEDIATION, ..." },
+        "gate_level": { "type": "string", "pattern": "^C[1-6]$" },
+        "decided_at": { "type": "string", "format": "date-time" },
+        "commit": { "type": "string", "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$" }
+      }
+    },
+    "integrity": {
+      "type": "object",
+      "required": ["state_sha256", "signature"],
+      "properties": {
+        "state_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "SHA-256 of the RFC 8785 canonical document without 'integrity'." },
+        "signature": {
+          "type": "object",
+          "required": ["algorithm", "signature_base64"],
+          "properties": { "algorithm": { "const": "ed25519" }, "key_id": { "type": "string" }, "signature_base64": { "type": "string" } }
+        }
+      }
+    }
+  }
+}

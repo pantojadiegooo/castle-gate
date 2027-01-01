@@ -16,6 +16,12 @@ const path = require('path');
 const { canonicalize, canonicalHash } = require('../crypto/canonicalizer');
 const { signPayload, verifySignature } = require('../crypto/signer');
 const { deriveKeyId } = require('../crypto/signing-key');
+const {
+  DEFAULT_CERTIFICATE_VALIDITY_DAYS,
+  MAX_CERTIFICATE_VALIDITY_DAYS,
+  DAY_MS,
+  evaluateCertificateValidityWindow
+} = require('../crypto/timestamps');
 
 const CERTIFICATE_SCHEMA_VERSION = '2.0.0-assurance';
 
@@ -30,7 +36,8 @@ const CERTIFICATE_SCHEMA_VERSION = '2.0.0-assurance';
  *   commit_sha?: string,
  *   audit_trail_reference?: string,
  *   private_key_pem?: string,
- *   public_key_pem?: string
+ *   public_key_pem?: string,
+ *   validity_days?: number   Certificate validity window (default 30, max 365). Written as signed expires_at.
  * }
  * @returns {Object} Cryptographically verifiable Release Certificate
  */
@@ -61,7 +68,16 @@ function generateReleaseCertificate(params) {
     throw new Error('[Release Authorizer] Release Forbidden: Active Gate Breaker detected. Mandatory veto enforced.');
   }
 
-  const timestamp = new Date().toISOString();
+  const validityDays = params.validity_days === undefined || params.validity_days === null
+    ? DEFAULT_CERTIFICATE_VALIDITY_DAYS
+    : Number(params.validity_days);
+  if (!Number.isFinite(validityDays) || validityDays <= 0 || validityDays > MAX_CERTIFICATE_VALIDITY_DAYS) {
+    throw new Error(`[Release Authorizer] validity_days must be a number in (0, ${MAX_CERTIFICATE_VALIDITY_DAYS}] (got "${params.validity_days}").`);
+  }
+
+  const issuedAtDate = new Date();
+  const timestamp = issuedAtDate.toISOString();
+  const expiresAt = new Date(issuedAtDate.getTime() + validityDays * DAY_MS).toISOString();
   const evaluationId = (cqs_evaluation_result && cqs_evaluation_result.evaluation_id) || (gate_decision.versioning && gate_decision.versioning.evaluation_id) || 'UNSPECIFIED_EVAL';
   const releaseId = `REL-CERT-${gate_decision.gate_level}-${Date.now()}`;
   const commit = (commit_sha && commit_sha !== 'unspecified_sha' && commit_sha !== 'UNSPECIFIED_COMMIT')
@@ -79,6 +95,7 @@ function generateReleaseCertificate(params) {
     certificate_id: releaseId,
     authorization_status: 'AUTHORIZED_FOR_RELEASE',
     issued_at: timestamp,
+    expires_at: expiresAt,
     nonce: nonce,
     target_system: {
       name: (target_system && target_system.name) || (cqs_evaluation_result && cqs_evaluation_result.target_system && cqs_evaluation_result.target_system.name) || 'unspecified_target',
@@ -164,30 +181,40 @@ function generateReleaseCertificate(params) {
 }
 
 /**
- * Verifies the integrity and optional cryptographic signature of a Release Certificate.
- * 
- * @param {Object|string} certificateOrPath 
- * @param {string} [publicKeyPem] Optional Ed25519 public key in PEM format
- * @returns {Object} { valid: boolean, errors: Array<string>, signature_valid?: boolean }
+ * Verifies a Release Certificate (fail-closed).
+ *
+ * A certificate is valid only if ALL of the following hold:
+ *  - authorization_status === 'AUTHORIZED_FOR_RELEASE'
+ *  - integrity.certificate_digest equals the RFC 8785 canonical SHA-256 of the payload
+ *    (the legacy JSON.stringify digest is no longer accepted)
+ *  - it carries an Ed25519 signature that verifies against the CALLER-supplied public key
+ *    (the public key embedded in the certificate is never used)
+ *  - it is within its validity window (issued_at not in the future, not expired)
+ *  - if options.expectedCommit is given, target_system.commit_sha equals it exactly
+ *
+ * @param {Object|string} certificateOrPath
+ * @param {string} publicKeyPem Operator-supplied Ed25519 public key in PEM format (REQUIRED)
+ * @param {Object} [options] { now, expectedCommit, defaultValidityDays }
+ * @returns {Object} { valid: boolean, errors: Array<string>, signature_valid: boolean, verified_key_id?: string }
  */
-function verifyReleaseCertificate(certificateOrPath, publicKeyPem = null) {
+function verifyReleaseCertificate(certificateOrPath, publicKeyPem = null, options = {}) {
   let certificate = certificateOrPath;
   if (typeof certificateOrPath === 'string') {
     const resolvedPath = path.resolve(certificateOrPath);
     if (!fs.existsSync(resolvedPath)) {
-      return { valid: false, errors: [`Certificate file not found: ${certificateOrPath}`] };
+      return { valid: false, errors: [`Certificate file not found: ${certificateOrPath}`], signature_valid: false };
     }
     try {
       certificate = JSON.parse(fs.readFileSync(resolvedPath, 'utf8'));
     } catch (e) {
-      return { valid: false, errors: [`Malformed certificate JSON file: ${e.message}`] };
+      return { valid: false, errors: [`Malformed certificate JSON file: ${e.message}`], signature_valid: false };
     }
   }
 
   const errors = [];
 
-  if (!certificate || typeof certificate !== 'object') {
-    return { valid: false, errors: ['Invalid certificate object'] };
+  if (!certificate || typeof certificate !== 'object' || Array.isArray(certificate)) {
+    return { valid: false, errors: ['Invalid certificate object'], signature_valid: false };
   }
 
   if (certificate.authorization_status !== 'AUTHORIZED_FOR_RELEASE') {
@@ -196,46 +223,58 @@ function verifyReleaseCertificate(certificateOrPath, publicKeyPem = null) {
 
   if (!certificate.integrity || !certificate.integrity.certificate_digest) {
     errors.push('Certificate missing integrity digest');
-    return { valid: false, errors };
+    return { valid: false, errors, signature_valid: false };
   }
 
   const { integrity, ...rawPayload } = certificate;
-  
-  // RFC 8785 Canonical verification
-  const canonicalPayload = canonicalize(rawPayload);
-  const calculatedDigest = crypto.createHash('sha256').update(canonicalPayload, 'utf8').digest('hex');
 
+  // RFC 8785 canonical digest only (no legacy JSON.stringify fallback)
+  const calculatedDigest = crypto.createHash('sha256').update(canonicalize(rawPayload), 'utf8').digest('hex');
   if (calculatedDigest !== integrity.certificate_digest) {
-    // Fallback: test legacy JSON.stringify formatting for backwards compatibility
-    const legacyDigest = crypto.createHash('sha256').update(JSON.stringify(rawPayload)).digest('hex');
-    if (legacyDigest !== integrity.certificate_digest) {
-      errors.push('Certificate digest mismatch: certificate payload has been tampered with or modified');
+    errors.push('Certificate digest mismatch: certificate payload has been tampered with or modified');
+  }
+
+  // Signature is mandatory and must verify against the operator-supplied key ONLY.
+  let signatureValid = false;
+  let verifiedKeyId = null;
+  const pki = integrity.pki_signature_extension;
+  const sigBase64 = pki && pki.signature_base64;
+  if (!sigBase64) {
+    errors.push('Certificate is unsigned (digest-only); an Ed25519 signature is required');
+  } else if (!publicKeyPem) {
+    errors.push('No operator-supplied public key: signed certificates are only verified against a key supplied by the verifier, never the embedded key');
+  } else {
+    const sigVerify = verifySignature(rawPayload, sigBase64, publicKeyPem);
+    if (!sigVerify.valid) {
+      errors.push(`Digital signature verification failed: ${sigVerify.error}`);
+    } else {
+      signatureValid = true;
+      try { verifiedKeyId = deriveKeyId(publicKeyPem); } catch (e) { verifiedKeyId = null; }
     }
   }
 
-  // If PKI signature extension is enabled or public key is supplied, verify Ed25519 signature
-  let signatureValid = null;
-  const pki = integrity.pki_signature_extension;
-  const pubKey = publicKeyPem || (pki && pki.public_key_pem);
+  const window = evaluateCertificateValidityWindow(rawPayload, {
+    now: options.now,
+    defaultValidityDays: options.defaultValidityDays
+  });
+  if (!window.valid) {
+    errors.push(window.reason);
+  }
 
-  if (pki && pki.enabled && pki.signature_base64) {
-    if (!pubKey) {
-      errors.push('Signed certificate requires a public key to verify signature');
-    } else {
-      const sigVerify = verifySignature(rawPayload, pki.signature_base64, pubKey);
-      if (!sigVerify.valid) {
-        errors.push(`Digital signature verification failed: ${sigVerify.error}`);
-        signatureValid = false;
-      } else {
-        signatureValid = true;
-      }
+  if (options.expectedCommit) {
+    const commit = rawPayload.target_system && rawPayload.target_system.commit_sha;
+    if (!commit) {
+      errors.push(`Certificate contains no commit SHA, expected "${options.expectedCommit}"`);
+    } else if (commit !== options.expectedCommit) {
+      errors.push(`Commit SHA mismatch: certificate "${commit}" !== expected "${options.expectedCommit}"`);
     }
   }
 
   return {
-    valid: errors.length === 0,
+    valid: errors.length === 0 && signatureValid,
     errors: errors,
     signature_valid: signatureValid,
+    verified_key_id: verifiedKeyId,
     verified_id: certificate.certificate_id,
     target_system: certificate.target_system
   };

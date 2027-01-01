@@ -19,7 +19,8 @@
     "action.yml"
   ],
   "scripts": {
-    "test": "node tests/provenance-attestations.test.js && node tests/supply-chain.test.js && node tests/reevaluation.test.js && node tests/quality-engineering.test.js && node tests/runtime-verification.test.js",
+    "test": "node tests/provenance-attestations.test.js && node tests/supply-chain.test.js && node tests/reevaluation.test.js && node tests/quality-engineering.test.js && node tests/runtime-verification.test.js && node tests/adversarial-verify.test.js && node tests/adversarial-engine.test.js && node tests/adversarial-cli.test.js && node --test tests/attack-simulation.test.js && node --test tests/deploy-config-probe.test.js && node --test tests/rendered-site-probe.test.js && node --test tests/ingestion-adapters.test.js && node --test tests/live-site-probe.test.js && node --test tests/manual-attestation.test.js && node --test tests/secrets-scanner.test.js && node --test tests/monitor.test.js && node --test tests/monitor-sensors.test.js && node --test tests/seal-report.test.js && node --test tests/extra-sensors.test.js && node --test tests/coverage-policy.test.js && node --test tests/shield.test.js && node --test tests/hunter.test.js && node --test tests/panel.test.js && node --test tests/lockfile-sync.test.js && node --test tests/live-bypass-header.test.js && node --test tests/crux-origin.test.js",
+    "test:bridge": "node --test ci/*.test.cjs",
     "test:provenance": "node tests/provenance-attestations.test.js",
     "test:supply-chain": "node tests/supply-chain.test.js",
     "test:reevaluation": "node tests/reevaluation.test.js",
@@ -38,13 +39,13 @@
   "author": "Grupo Castillo Engineering <engineering@grupocastillo.com>",
   "license": "SEE LICENSE IN LICENSE",
   "dependencies": {
-    "acorn": "^8.18.0"
+    "acorn": "^8.18.0",
+    "axe-core": "^4.13.0",
+    "jsdom": "^30.0.1"
   },
   "devDependencies": {
     "@babel/parser": "^8.0.4",
     "ajv": "^8.20.0",
-    "ajv-formats": "^3.0.1",
-    "axe-core": "^4.13.0",
-    "jsdom": "^30.0.1"
+    "ajv-formats": "^3.0.1"
   }
 }

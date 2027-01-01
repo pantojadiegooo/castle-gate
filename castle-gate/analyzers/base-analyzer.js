@@ -12,7 +12,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { canonicalize } = require('../crypto/canonicalizer');
-const { safeDiscoverFiles, validatePathWithinWorkspace, DEFAULT_RESOURCE_LIMITS } = require('./security-guard');
+const { safeDiscoverFiles, validatePathWithinWorkspace, DEFAULT_RESOURCE_LIMITS, LIMIT_TYPES } = require('./security-guard');
 
 const DEFAULT_IGNORED_DIRS = new Set([
   'node_modules',
@@ -63,8 +63,15 @@ class BaseAnalyzer {
       maxDepth: options.maxDepth || DEFAULT_RESOURCE_LIMITS.MAX_DIRECTORY_DEPTH
     };
 
-    const { files, warnings } = safeDiscoverFiles(targetDir, discoveryOptions);
-    this._lastDiscoveryWarnings = warnings;
+    const { files, warnings, limits_hit } = safeDiscoverFiles(targetDir, discoveryOptions);
+    this._lastDiscoveryWarnings = (this._lastDiscoveryWarnings || []).concat(warnings);
+    for (const limit of (limits_hit || [])) {
+      // A probe that deliberately caps its own file count below the global guard limit
+      // (and reports that through its own completeness flag) does not make the scan incomplete.
+      const selfManaged = this.selfManagedFileLimit === true && limit.type === LIMIT_TYPES.MAX_TOTAL_FILES &&
+        typeof options.maxFiles === 'number' && options.maxFiles < DEFAULT_RESOURCE_LIMITS.MAX_TOTAL_FILES;
+      if (!selfManaged) this._integrityIssues.push({ ...limit, probe: this.name });
+    }
     return files;
   }
 
@@ -76,14 +83,22 @@ class BaseAnalyzer {
    * @returns {string|null} File content string or null if unreadable/too large
    */
   safeReadFile(filePath, maxBytes = DEFAULT_RESOURCE_LIMITS.MAX_FILE_SIZE_BYTES) {
+    // A discovered file that cannot be read is NOT evidence of absence: record it so the
+    // scan is flagged incomplete (fail closed) instead of silently skipping it.
+    const issues = this._integrityIssues || (this._integrityIssues = []);
     try {
-      if (!fs.existsSync(filePath)) return null;
+      if (!fs.existsSync(filePath)) {
+        issues.push({ type: 'UNREADABLE_FILE', limit: null, path: filePath, probe: this.name, reason: 'missing' });
+        return null;
+      }
       const stat = fs.statSync(filePath);
       if (stat.size > maxBytes) {
+        issues.push({ type: LIMIT_TYPES.MAX_FILE_SIZE, limit: maxBytes, path: filePath, probe: this.name });
         return null; // Skip excessively large files to prevent DoS
       }
       return fs.readFileSync(filePath, 'utf8');
     } catch (err) {
+      issues.push({ type: 'UNREADABLE_FILE', limit: null, path: filePath, probe: this.name, reason: err.code || err.message });
       return null;
     }
   }
@@ -97,6 +112,8 @@ class BaseAnalyzer {
    */
   run(targetDir, options = {}) {
     const startTime = Date.now();
+    this._lastDiscoveryWarnings = [];
+    this._integrityIssues = [];
     let probeResult = {
       probe_name: this.name,
       probe_version: this.version,
@@ -120,8 +137,17 @@ class BaseAnalyzer {
         probeResult.warnings = this._lastDiscoveryWarnings;
       }
     } catch (err) {
+      probeResult.errors = Array.isArray(probeResult.errors) ? probeResult.errors : [];
       probeResult.errors.push(`Probe execution failed: ${err.message}`);
+      // An aborted probe produced no trustworthy control results.
+      probeResult.controls = {};
+      probeResult.execution_failed = true;
     }
+    if (!Array.isArray(probeResult.errors)) probeResult.errors = [];
+
+    // Structured completeness record consumed by the orchestrator (fail closed).
+    probeResult.integrity_issues = this._integrityIssues.slice();
+    probeResult.complete = probeResult.errors.length === 0 && probeResult.integrity_issues.length === 0;
 
     probeResult.execution_duration_ms = Date.now() - startTime;
 

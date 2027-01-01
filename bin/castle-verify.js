@@ -16,29 +16,41 @@
 
 const fs = require('fs');
 const path = require('path');
-const { verifyAssuranceArtifact } = require('../castle-gate/verifier/castle-verify');
+const { verifyAssuranceArtifact, normalizeArtifactType, ARTIFACT_TYPES } = require('../castle-gate/verifier/castle-verify');
 
 function printUsage() {
   console.log(`
-Castle Gate Independent Verifier (castle-verify v1.0.1)
+Castle Gate Independent Verifier (castle-verify v2.0.0)
 Cryptographic Offline Software Assurance Verification Tool | Grupo Castillo
 
 USAGE:
-  castle-verify --artifact <file> [options]
-  castle-verify <file> [options]
+  castle-verify --cert <file> --key <public.pem> [options]
+  castle-verify <file> --key <public.pem> [options]
+
+A certificate is VALID only if it is Ed25519-signed over its RFC 8785 canonical payload,
+the signature verifies against a key YOU supply (--key or --trust-anchor; keys embedded in
+the certificate are never trusted), authorization_status is AUTHORIZED_FOR_RELEASE, it is not
+expired, and every requested binding (--commit, --policy-hash) is present and matches.
+Unsigned / digest-only artifacts are always INVALID.
 
 OPTIONS:
-  --artifact, -a <file>         Path to evidence.json, release-certificate.json, or dsse.json.
-  --key, -k <file>              Path to Ed25519 public key (.pem) for asymmetric signature verification.
-  --trust-anchor, --anchor <f>  Path to independent trust-anchors.json store.
-  --require-trust-anchor        Enforce fail-closed check that signing key is anchored in a trusted root.
-  --revocations, --rev-manifest <f> Path to signed key revocation manifest JSON.
-  --require-revocation-check    Enforce fail-closed check against key revocation manifest.
-  --commit <sha>                Expected Git commit SHA to assert against evidence binding.
-  --policy-hash <hash>          Expected canonical policy SHA-256 hash.
-  --html, --report <file>       Path to compliance-report.html to verify report integrity binding.
-  --sarif <file>                Path to sarif.json to verify SARIF integrity binding.
-  --sbom <file>                 Path to sbom.json to verify SBOM integrity binding.
+  --artifact, --cert, -a <file> Path to release-certificate.json (or evidence/snapshot/DSSE with --type).
+  --type <kind>                 release-certificate (default) | evidence | runtime-snapshot | attestation.
+                                Only release-certificate can ever mean "authorized for release".
+  --key, -k <file>              Operator-supplied Ed25519 public key (.pem) that must verify the signature.
+  --trust-anchor, --anchor <f>  Independent trust-anchors.json store (also used as key source if no --key).
+  --require-trust-anchor        Fail closed unless the verifying key is anchored in the trust store.
+  --revocations, --rev-manifest <f> Signed key revocation manifest JSON (implies a strict revocation check).
+  --revocation-key <file>       Revocation authority Ed25519 public key that must have signed the manifest.
+  --require-revocation-check    Fail closed unless a signed revocation manifest proves the key is not revoked.
+  --commit <sha>                Expected Git commit SHA; the certificate must contain exactly this commit.
+  --policy-hash <hash>          Expected canonical policy SHA-256; the certificate must record exactly this hash.
+  --max-validity-days <n>       Validity for legacy certificates without expires_at (default 30).
+  --html, --report <file>       compliance-report.html to verify against the signed digest.
+  --sarif <file>                sarif.json to verify against the signed digest.
+  --sbom <file>                 sbom.json to verify against the signed digest.
+  --subject, -s <file>          Physical artifact that must match a signed in-toto subject digest.
+  --transparency <file>         Transparency log receipt to verify.
   --json                        Output verification verdict and diagnostics in JSON format.
   --help, -h                    Displays this help screen.
 
@@ -64,6 +76,9 @@ function parseArgs(argv) {
     sbomPath: null,
     subjectPath: null,
     transparencyReceiptPath: null,
+    revocationAuthorityKeyPath: null,
+    artifactType: null,
+    maxValidityDays: null,
     jsonOutput: false,
     help: false,
     cliError: null
@@ -145,10 +160,41 @@ function parseArgs(argv) {
       } else {
         parsed.transparencyReceiptPath = argv[++i];
       }
+    } else if (arg === '--revocation-key' || arg === '--revocation-authority-key') {
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
+        parsed.cliError = `Missing required value for ${arg}`;
+      } else {
+        parsed.revocationAuthorityKeyPath = argv[++i];
+      }
+    } else if (arg === '--type' || arg === '--artifact-type') {
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
+        parsed.cliError = `Missing required value for ${arg}`;
+      } else {
+        const value = argv[++i];
+        if (!normalizeArtifactType(value)) {
+          parsed.cliError = `Invalid value for ${arg}: "${value}" (expected ${Object.values(ARTIFACT_TYPES).join(', ')})`;
+        } else {
+          parsed.artifactType = normalizeArtifactType(value);
+        }
+      }
+    } else if (arg === '--max-validity-days') {
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
+        parsed.cliError = `Missing required value for ${arg}`;
+      } else {
+        const value = argv[++i];
+        const n = Number(value);
+        if (!/^\d+$/.test(value) || !Number.isInteger(n) || n < 1 || n > 365) {
+          parsed.cliError = `Invalid value for ${arg}: "${value}" (expected an integer between 1 and 365)`;
+        } else {
+          parsed.maxValidityDays = n;
+        }
+      }
     } else if (!arg.startsWith('-') && !parsed.artifactPath) {
       parsed.artifactPath = arg;
     } else if (arg.startsWith('-')) {
       parsed.cliError = `Unknown option: ${arg}`;
+    } else {
+      parsed.cliError = `Unexpected extra argument: ${arg}`;
     }
   }
 
@@ -186,7 +232,10 @@ function main() {
     sarifPath: args.sarifPath,
     sbomPath: args.sbomPath,
     subjectPath: args.subjectPath,
-    transparencyReceiptPath: args.transparencyReceiptPath
+    transparencyReceiptPath: args.transparencyReceiptPath,
+    revocationAuthorityKeyPath: args.revocationAuthorityKeyPath,
+    artifactType: args.artifactType || ARTIFACT_TYPES.RELEASE_CERTIFICATE,
+    maxCertificateValidityDays: args.maxValidityDays || undefined
   });
 
   if (args.jsonOutput) {
@@ -196,7 +245,9 @@ function main() {
     console.log('Castle Gate — Independent Cryptographic Assurance Verification');
     console.log('================================================================');
     console.log(`Target Artifact:        ${args.artifactPath}`);
+    console.log(`Artifact Type:          ${(result.metadata && result.metadata.artifact_type) || args.artifactType || ARTIFACT_TYPES.RELEASE_CERTIFICATE}`);
     if (args.publicKeyPath) console.log(`Public Key:             ${args.publicKeyPath}`);
+    if (args.revocationAuthorityKeyPath) console.log(`Revocation Authority:   ${args.revocationAuthorityKeyPath}`);
     if (args.trustAnchorPath) console.log(`Trust Anchor Store:     ${args.trustAnchorPath}`);
     if (args.revocationManifestPath) console.log(`Revocation Manifest:    ${args.revocationManifestPath}`);
     if (args.requireTrustAnchor) console.log(`Trust Anchor Enforced:  YES`);
@@ -207,14 +258,20 @@ function main() {
       console.log(`Commit SHA:             ${result.metadata.commit_sha || 'N/A'}`);
       console.log(`Gate Level:             ${result.metadata.gate_level || 'N/A'}`);
       console.log(`Gate Decision:          ${result.metadata.gate_decision || 'N/A'}`);
-      console.log(`CQS Score:              ${result.metadata.cqs_score !== null ? result.metadata.cqs_score : 'N/A'}`);
+      console.log(`CQS Score:              ${result.metadata.cqs_score !== null && result.metadata.cqs_score !== undefined ? result.metadata.cqs_score : 'N/A'}`);
+      if (result.metadata.expires_at) console.log(`Expires At:             ${result.metadata.expires_at}`);
+      if (result.metadata.trust_chain && result.metadata.trust_chain.signing_key_id) {
+        console.log(`Verified Signing Key:   ${result.metadata.trust_chain.signing_key_id}`);
+      }
     }
     console.log('----------------------------------------------------------------');
     console.log('DIAGNOSTIC LOG:');
     result.details.forEach((d, idx) => console.log(`  [${idx + 1}] ${d}`));
     console.log('----------------------------------------------------------------');
-    if (result.status === 'VALID') {
-      console.log(`VERDICT: [VALID] (Cryptographically verified & authentic)`);
+    if (result.status === 'VALID' && result.metadata && result.metadata.release_authorized) {
+      console.log(`VERDICT: [VALID] (Signed release authorization verified against operator key)`);
+    } else if (result.status === 'VALID') {
+      console.log(`VERDICT: [VALID] (Authentic ${result.metadata ? result.metadata.artifact_type : 'artifact'} — NOT a release authorization)`);
     } else {
       console.log(`VERDICT: [INVALID] (Verification failed)`);
     }

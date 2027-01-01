@@ -1,0 +1,16 @@
+{
+  "_comment": "PLANTILLA. Copiar a ci/operator/trust-ring.json solo con claves PUBLICAS reales (SPKI PEM Ed25519). Nunca claves privadas. Generar el archivo final con ApproverTrustRing.saveToFile (ver docs/CI-CD-CENTRAL.md) para que trust_ring_sha256 sea correcto; este ejemplo no se carga tal cual.",
+  "schema_version": "2.0.0-assurance",
+  "trust_ring_id": "RING-GC-PRODUCCION",
+  "name": "Grupo Castillo Engineering & Security Authorized Approvers",
+  "created_at": "<ISO-8601>",
+  "trust_ring_sha256": "<calculado por saveToFile>",
+  "approvers": [
+    {
+      "key_id": "ed25519:<16 hex derivados de la clave publica>",
+      "public_key_pem": "-----BEGIN PUBLIC KEY-----\nPLACEHOLDER_PUBLIC_KEY_DO_NOT_USE\n-----END PUBLIC KEY-----",
+      "identity": { "name": "<revisor de QA / accesibilidad>", "email": "<correo>", "role": "QA_LEAD" },
+      "validity": { "valid_from": "<ISO-8601>", "valid_until": "<ISO-8601, maximo 1 año>" }
+    }
+  ]
+}

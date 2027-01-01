@@ -1,0 +1,70 @@
+# Castle Hunter — nightly authorized attack-surface run (EXAMPLE, DISABLED BY DEFAULT)
+#
+# Documentation only: it lives in docs/examples/, NOT in .github/workflows/, so GitHub never runs it.
+# To adopt it the owner must, deliberately:
+#   1. have a signed authorization from each client and a signed scope (castle-gate hunter authorize);
+#   2. copy this file to .github/workflows/ in a PRIVATE operations repository (never a client repo);
+#   3. create the secrets named below (operator key, trust ring, scope files);
+#   4. uncomment the `schedule:` block — until then it only runs by manual dispatch;
+#   5. decide where the signed state directory is persisted between runs.
+# The job never pushes, merges or deploys: fix branches stay inside the runner unless the owner adds
+# an explicit, reviewed step to publish them as DRAFT PRs.
+
+name: castle-hunter (example)
+
+on:
+  workflow_dispatch:
+    inputs:
+      scope_name:
+        description: "Scope file name under .castle-hunter/scopes/"
+        required: true
+# schedule:
+#   - cron: "23 8 * * *"   # 02:23 America/Mexico_City (UTC-6), inside a 01:00-05:00 window
+
+permissions:
+  contents: read
+
+concurrency:
+  group: castle-hunter
+  cancel-in-progress: false
+
+jobs:
+  hunt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4            # pin to a full commit SHA when adopting
+      - uses: actions/setup-node@v4          # pin to a full commit SHA when adopting
+        with:
+          node-version: 22
+      - run: npm ci --ignore-scripts
+      - uses: actions/download-artifact@v4   # previous signed state (chain verified before every append)
+        continue-on-error: true
+        with:
+          name: castle-hunter-state
+          path: .castle-hunter/state
+      - name: Operator key and trust ring
+        env:
+          OPERATOR_KEY: ${{ secrets.CASTLE_HUNTER_OPERATOR_KEY }}
+          TRUST_RING: ${{ secrets.CASTLE_HUNTER_TRUST_RING }}
+        run: |
+          umask 077
+          printf '%s\n' "$OPERATOR_KEY" > "$RUNNER_TEMP/operator.pem"
+          printf '%s\n' "$TRUST_RING" > "$RUNNER_TEMP/ring.json"
+      - name: Verify previous log
+        run: npx castle-gate hunter verify-log --state-dir .castle-hunter/state --pubkey .castle-hunter/operator-public.pem || [ ! -d .castle-hunter/state/streams ]
+      - name: Hunt (refuses outside the scope window / scope / kill switch)
+        env:
+          SCOPE_NAME: ${{ inputs.scope_name }}
+        run: |
+          npx castle-gate hunter run --scope ".castle-hunter/scopes/${SCOPE_NAME}" \
+            --trust-ring "$RUNNER_TEMP/ring.json" --state-dir .castle-hunter/state \
+            --key "$RUNNER_TEMP/operator.pem" --json
+      - if: always()
+        uses: actions/upload-artifact@v4     # pin to a full commit SHA when adopting
+        with:
+          name: castle-hunter-state
+          path: .castle-hunter/state
+          retention-days: 90
+      - if: always()
+        run: rm -f "$RUNNER_TEMP/operator.pem"

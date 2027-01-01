@@ -10,7 +10,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { execSync } = require('child_process');
+const { execSync, execFileSync } = require('child_process');
 
 /**
  * Computes a deterministic tree hash over a directory's contents (excluding ignored dirs).
@@ -132,7 +132,64 @@ function resolveGitProvenance(targetDir, overrides = {}) {
   };
 }
 
+/**
+ * Returns the nearest directory at or above `dir` that contains a `.git` entry, or null.
+ */
+function findGitRoot(dir) {
+  let current = path.resolve(dir || '.');
+  for (;;) {
+    if (fs.existsSync(path.join(current, '.git'))) return current;
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
+const FULL_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+/**
+ * Verifies that an operator-claimed commit is exactly the HEAD of the scanned directory.
+ * Never "fixes" the claim: a scan may only be bound to the commit it actually scanned.
+ *
+ * @param {string} targetDir
+ * @param {string} expectedCommit full 40/64-hex SHA
+ * @returns {{status: 'MATCH'|'MISMATCH'|'NOT_A_GIT_REPOSITORY'|'INVALID_COMMIT_FORMAT'|'GIT_ERROR',
+ *            expected: string, head: string|null, git_root: string|null, error?: string}}
+ */
+function verifyCommitAgainstHead(targetDir, expectedCommit) {
+  const expected = String(expectedCommit === undefined || expectedCommit === null ? '' : expectedCommit).trim();
+  const resolvedDir = path.resolve(targetDir || '.');
+  const gitRoot = findGitRoot(resolvedDir);
+  if (!gitRoot) {
+    return { status: 'NOT_A_GIT_REPOSITORY', expected, head: null, git_root: null };
+  }
+
+  let head;
+  try {
+    head = execFileSync('git', ['rev-parse', '--verify', 'HEAD^{commit}'], {
+      cwd: resolvedDir,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 5000
+    }).toString().trim().toLowerCase();
+  } catch (e) {
+    const detail = ((e && e.stderr && e.stderr.toString()) || (e && e.message) || String(e)).trim();
+    return { status: 'GIT_ERROR', expected, head: null, git_root: gitRoot, error: detail.slice(0, 300) || 'git rev-parse HEAD failed' };
+  }
+  if (!FULL_SHA_RE.test(head)) {
+    return { status: 'GIT_ERROR', expected, head: null, git_root: gitRoot, error: `unexpected HEAD value "${head.slice(0, 80)}"` };
+  }
+  if (!FULL_SHA_RE.test(expected.toLowerCase())) {
+    return { status: 'INVALID_COMMIT_FORMAT', expected, head, git_root: gitRoot };
+  }
+  if (expected.toLowerCase() !== head) {
+    return { status: 'MISMATCH', expected, head, git_root: gitRoot };
+  }
+  return { status: 'MATCH', expected, head, git_root: gitRoot };
+}
+
 module.exports = {
   computeDirectoryTreeHash,
-  resolveGitProvenance
+  resolveGitProvenance,
+  verifyCommitAgainstHead,
+  findGitRoot
 };

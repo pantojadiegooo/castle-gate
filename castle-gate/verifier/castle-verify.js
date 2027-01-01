@@ -1,15 +1,29 @@
 /**
  * Castle Security & Quality Gate — Independent Verifier (`castle-verify`)
- * 
+ *
  * Standalone, offline cryptographic verifier for Castle Gate Evidence & Certificates.
  * Requires ZERO reliance on Grupo Castillo servers, APIs, or internet connectivity.
- * 
- * Principles of Trust:
- * 1. Offline cryptographic verification using Ed25519 public key and RFC 8785 canonicalization.
- * 2. Complete non-repudiation: guarantees evidence was evaluated for the exact commit, policy, and CQS version.
- * 3. Independent Trust Anchor verification: prevents rogue certificate + key substitution on compromised sites.
- * 4. Key Revocation evaluation: enforces fail-closed rejection for revoked signing keys.
- * 5. Tamper-evident binding: any alteration to score, decision, findings, or artifacts yields INVALID.
+ *
+ * Trust model (fail-closed — every rule below must hold for a VALID verdict):
+ * 1. Authenticity: the artifact carries an Ed25519 signature over its RFC 8785 canonical
+ *    payload, and that signature verifies against a key supplied by the OPERATOR
+ *    (`publicKeyPem`/`publicKeyPath` or an independent trust-anchor store). Keys, key ids
+ *    or verifier URLs embedded in the artifact itself are never trusted. Digest-only
+ *    (unsigned) artifacts are INVALID: anyone can recompute a SHA-256.
+ * 2. Identity: the signing key id is derived from the key that actually verified the
+ *    signature (SHA-256 of its SPKI DER), never read from the artifact's claim.
+ * 3. Authorization: by default the artifact must be a release certificate whose signed
+ *    authorization_status is AUTHORIZED_FOR_RELEASE. Signed BLOCKED certificates are INVALID.
+ *    Other artifact kinds (evidence, runtime snapshot, DSSE attestation) must be requested
+ *    explicitly via `artifactType` and are never reported as release authorizations.
+ * 4. Freshness: certificates must have a valid issued_at (not in the future beyond 5 min of
+ *    clock skew) and must not be expired (expires_at, or issued_at + 30 days for legacy
+ *    certificates without expires_at).
+ * 5. Binding: when an expected commit / policy hash is requested, the signed payload must
+ *    contain it and match exactly. Missing binding = INVALID.
+ * 6. Revocation: when requested (or when a manifest is supplied), the manifest must be signed
+ *    by an operator-supplied revocation authority key distinct from the signing key. Keys
+ *    revoked for KEY_COMPROMISE invalidate every certificate they signed.
  */
 
 'use strict';
@@ -17,35 +31,128 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { canonicalize, canonicalHash } = require('../crypto/canonicalizer');
+const { canonicalize } = require('../crypto/canonicalizer');
 const { verifySignature } = require('../crypto/signer');
 const { verifyDsseEnvelope } = require('../crypto/dsse');
 const { loadKey, deriveKeyId } = require('../crypto/signing-key');
 const { TrustAnchorStore } = require('../crypto/trust-anchor');
-const { checkKeyRevocationStatus, validateRevocationManifest } = require('../crypto/key-revocation');
+const { checkKeyRevocationStatus } = require('../crypto/key-revocation');
+const {
+  DEFAULT_CERTIFICATE_VALIDITY_DAYS,
+  MAX_CLOCK_SKEW_MS,
+  parseStrictIsoTimestamp,
+  resolveNow,
+  evaluateCertificateValidityWindow
+} = require('../crypto/timestamps');
+
+const AUTHORIZED_STATUS = 'AUTHORIZED_FOR_RELEASE';
+
+const ARTIFACT_TYPES = Object.freeze({
+  RELEASE_CERTIFICATE: 'release-certificate',
+  EVIDENCE: 'evidence',
+  RUNTIME_SNAPSHOT: 'runtime-snapshot',
+  ATTESTATION: 'attestation'
+});
+
+const TYPE_ALIASES = Object.freeze({
+  'release-certificate': ARTIFACT_TYPES.RELEASE_CERTIFICATE,
+  certificate: ARTIFACT_TYPES.RELEASE_CERTIFICATE,
+  cert: ARTIFACT_TYPES.RELEASE_CERTIFICATE,
+  evidence: ARTIFACT_TYPES.EVIDENCE,
+  'runtime-snapshot': ARTIFACT_TYPES.RUNTIME_SNAPSHOT,
+  snapshot: ARTIFACT_TYPES.RUNTIME_SNAPSHOT,
+  attestation: ARTIFACT_TYPES.ATTESTATION,
+  dsse: ARTIFACT_TYPES.ATTESTATION
+});
+
+/** Expected integrity digest field for each non-DSSE artifact type. */
+const DIGEST_FIELD_BY_TYPE = Object.freeze({
+  [ARTIFACT_TYPES.RELEASE_CERTIFICATE]: 'certificate_digest',
+  [ARTIFACT_TYPES.EVIDENCE]: 'payload_sha256',
+  [ARTIFACT_TYPES.RUNTIME_SNAPSHOT]: 'snapshot_digest'
+});
+
+function normalizeArtifactType(value) {
+  if (value === undefined || value === null || value === '') return ARTIFACT_TYPES.RELEASE_CERTIFICATE;
+  return Object.prototype.hasOwnProperty.call(TYPE_ALIASES, String(value).toLowerCase())
+    ? TYPE_ALIASES[String(value).toLowerCase()]
+    : null;
+}
+
+function sha256Hex(data) {
+  return crypto.createHash('sha256').update(data).digest('hex');
+}
+
+function getPath(obj, keys) {
+  let cur = obj;
+  for (const k of keys) {
+    if (!cur || typeof cur !== 'object') return undefined;
+    cur = cur[k];
+  }
+  return cur;
+}
+
+/** Collects every value present at the given paths (non-empty strings only). */
+function collectStrings(obj, pathList) {
+  const out = [];
+  for (const p of pathList) {
+    const v = getPath(obj, p);
+    if (typeof v === 'string' && v.length > 0) out.push(v);
+  }
+  return out;
+}
+
+/** Normalizes an operator-supplied public key into { pem, keyId, source }. Ed25519 only. */
+function normalizeOperatorKey(pem, source) {
+  const keyObj = crypto.createPublicKey(pem);
+  if (keyObj.asymmetricKeyType !== 'ed25519') {
+    throw new Error(`key from ${source} is "${keyObj.asymmetricKeyType}", only ed25519 is accepted`);
+  }
+  const spkiPem = keyObj.export({ type: 'spki', format: 'pem' });
+  return { pem: spkiPem, keyId: deriveKeyId(keyObj), source };
+}
+
+function loadPublicKeyFromPath(keyPath) {
+  return loadKey(keyPath).publicKeyPem;
+}
+
+function readJsonFile(filePath, label) {
+  if (!filePath || !fs.existsSync(filePath)) {
+    return { error: `${label} file not found: "${filePath}" (fail-closed).` };
+  }
+  try {
+    return { value: JSON.parse(fs.readFileSync(filePath, 'utf8')) };
+  } catch (err) {
+    return { error: `Malformed JSON in ${label} "${filePath}": ${err.message}` };
+  }
+}
 
 /**
- * Verifies a Castle Gate Evidence Artifact, Release Certificate, or DSSE Envelope.
- * 
+ * Verifies a Castle Gate Release Certificate (default), Evidence Artifact, Runtime Snapshot,
+ * or DSSE attestation envelope.
+ *
  * @param {Object} params {
  *   artifactPath: string,
- *   publicKeyPath?: string,
- *   publicKeyPem?: string,
- *   trustAnchorPath?: string,
+ *   artifactType?: 'release-certificate'|'evidence'|'runtime-snapshot'|'attestation' (default 'release-certificate'),
+ *   publicKeyPath?: string,          Operator-supplied Ed25519 verification key (PEM file)
+ *   publicKeyPem?: string,           Operator-supplied Ed25519 verification key (PEM text)
+ *   trustAnchorPath?: string,        Independent trust-anchor store (also usable as key source)
  *   trustAnchorStore?: Object,
+ *   requireTrustAnchor?: boolean,
  *   revocationManifestPath?: string,
  *   revocationManifest?: Object,
- *   requireTrustAnchor?: boolean,
+ *   revocationAuthorityKeyPath?: string,   Operator-supplied revocation authority key (PEM file)
+ *   revocationAuthorityPublicKeyPem?: string,
  *   requireRevocationCheck?: boolean,
  *   expectedCommit?: string,
  *   expectedPolicyHash?: string,
- *   reportHtmlPath?: string,
- *   sarifPath?: string,
- *   sbomPath?: string
+ *   maxCertificateValidityDays?: number,   Default validity for certificates without expires_at (30)
+ *   now?: Date|string|number,              Verification clock (tests)
+ *   reportHtmlPath?, sarifPath?, sbomPath?, subjectPath?, transparencyReceiptPath?, baselinePath?
  * }
  * @returns {Object} { status: 'VALID'|'INVALID', details: Array<string>, metadata: Object }
  */
-function verifyAssuranceArtifact(params) {
+function verifyAssuranceArtifact(params = {}) {
   const {
     artifactPath,
     publicKeyPath,
@@ -54,6 +161,8 @@ function verifyAssuranceArtifact(params) {
     trustAnchorStore,
     revocationManifestPath,
     revocationManifest,
+    revocationAuthorityKeyPath,
+    revocationAuthorityPublicKeyPem,
     requireTrustAnchor,
     requireRevocationCheck,
     expectedCommit,
@@ -68,6 +177,25 @@ function verifyAssuranceArtifact(params) {
 
   const diagnostics = [];
   let status = 'VALID';
+  const fail = (msg) => {
+    status = 'INVALID';
+    diagnostics.push(msg);
+  };
+
+  const requestedType = params.artifactType || params.expectedType;
+  const artifactType = normalizeArtifactType(requestedType);
+  if (!artifactType) {
+    return {
+      status: 'INVALID',
+      details: [`Unknown artifact type "${requestedType}". Expected one of: ${Object.values(ARTIFACT_TYPES).join(', ')}.`],
+      metadata: null
+    };
+  }
+
+  const nowMs = resolveNow(params.now);
+  if (nowMs === null) {
+    return { status: 'INVALID', details: ['Verification clock ("now") is invalid (fail-closed).'], metadata: null };
+  }
 
   // Step 1: Read artifact file
   if (!artifactPath || !fs.existsSync(artifactPath)) {
@@ -80,8 +208,7 @@ function verifyAssuranceArtifact(params) {
 
   let artifact;
   try {
-    const rawContent = fs.readFileSync(artifactPath, 'utf8');
-    artifact = JSON.parse(rawContent);
+    artifact = JSON.parse(fs.readFileSync(artifactPath, 'utf8'));
   } catch (err) {
     return {
       status: 'INVALID',
@@ -89,13 +216,17 @@ function verifyAssuranceArtifact(params) {
       metadata: null
     };
   }
+  if (!artifact || typeof artifact !== 'object' || Array.isArray(artifact)) {
+    return { status: 'INVALID', details: ['Artifact is not a JSON object.'], metadata: null };
+  }
 
-  // Step 2: Load Public Key if specified
-  let pubKey = publicKeyPem || null;
+  // Step 2: Assemble OPERATOR-supplied verification keys (never from the artifact)
+  const operatorKeys = [];
+  const explicitKeyPems = [];
+  if (publicKeyPem) explicitKeyPems.push({ pem: publicKeyPem, source: 'publicKeyPem' });
   if (publicKeyPath) {
     try {
-      const loaded = loadKey(publicKeyPath);
-      pubKey = loaded.publicKeyPem;
+      explicitKeyPems.push({ pem: loadPublicKeyFromPath(publicKeyPath), source: publicKeyPath });
     } catch (err) {
       return {
         status: 'INVALID',
@@ -104,372 +235,451 @@ function verifyAssuranceArtifact(params) {
       };
     }
   }
-
-  let unverifiedPayload = null;
-  let unverifiedStatement = null;
-  let isDsse = false;
-  let signatureInfo = null;
-
-  // Step 3: Handle DSSE Envelope format
-  if (artifact.payloadType && artifact.payload && Array.isArray(artifact.signatures)) {
-    isDsse = true;
-    if (!pubKey) {
-      status = 'INVALID';
-      diagnostics.push('DSSE Envelope requires an Ed25519 public key (--key) for verification.');
-    } else {
-      const dsseResult = verifyDsseEnvelope(artifact, pubKey);
-      if (!dsseResult.valid) {
-        status = 'INVALID';
-        diagnostics.push(`DSSE envelope signature verification failed: ${dsseResult.error}`);
-      } else {
-        diagnostics.push(`DSSE envelope signature verified successfully (Key ID: ${dsseResult.keyid}).`);
-        const stmt = dsseResult.statement;
-        unverifiedStatement = stmt;
-        unverifiedPayload = stmt.predicate || stmt;
-        signatureInfo = {
-          type: 'DSSE_IN_TOTO',
-          keyid: dsseResult.keyid,
-          payloadType: dsseResult.payloadType,
-          predicateType: stmt.predicateType || 'unspecified'
-        };
-        if (stmt.predicateType) {
-          diagnostics.push(`in-toto Statement v1 unpacked (Predicate Type: ${stmt.predicateType}).`);
-        }
-      }
-    }
-  } else {
-    // Standard Evidence or Release Certificate format
-    unverifiedPayload = artifact;
-  }
-
-  if (!unverifiedPayload || typeof unverifiedPayload !== 'object') {
-    return {
-      status: 'INVALID',
-      details: ['Payload could not be unpacked or is not a valid JSON object.', ...diagnostics],
-      metadata: null
-    };
-  }
-
-  // Step 3.5: Verify Physical Subject Artifact against in-toto Subject Digest
-  if (subjectPath) {
-    if (!fs.existsSync(subjectPath)) {
-      status = 'INVALID';
-      diagnostics.push(`Physical subject artifact not found: "${subjectPath}".`);
-    } else {
-      const subjectContent = fs.readFileSync(subjectPath);
-      const calculatedSubjectSha = crypto.createHash('sha256').update(subjectContent).digest('hex');
-      const subjectBaseName = path.basename(subjectPath);
-
-      const statementList = [];
-      if (unverifiedStatement && unverifiedStatement.subject) {
-        statementList.push(unverifiedStatement);
-      }
-      if (Array.isArray(artifact.statements)) {
-        statementList.push(...artifact.statements);
-      }
-
-      let foundMatchingSubject = false;
-      for (const st of statementList) {
-        const subjects = Array.isArray(st.subject) ? st.subject : [];
-        for (const sub of subjects) {
-          const recordedSha = sub.digest && (sub.digest.sha256 || sub.digest['sha256']);
-          if (sub.name === subjectBaseName || recordedSha === calculatedSubjectSha) {
-            foundMatchingSubject = true;
-            if (recordedSha && recordedSha !== calculatedSubjectSha) {
-              status = 'INVALID';
-              diagnostics.push(`Subject digest mismatch for "${subjectBaseName}": physical file SHA-256 (${calculatedSubjectSha}) does not match in-toto statement digest (${recordedSha}).`);
-            } else {
-              diagnostics.push(`Subject physical artifact integrity verified: "${subjectBaseName}" (${calculatedSubjectSha.substring(0, 16)}...).`);
-            }
-            break;
-          }
-        }
-        if (foundMatchingSubject) break;
-      }
-
-      if (!foundMatchingSubject && statementList.length > 0) {
-        status = 'INVALID';
-        diagnostics.push(`Subject "${subjectBaseName}" not found in in-toto Statement subject list.`);
-      }
+  for (const k of explicitKeyPems) {
+    try {
+      operatorKeys.push(normalizeOperatorKey(k.pem, k.source));
+    } catch (err) {
+      return { status: 'INVALID', details: [`Invalid operator verification key: ${err.message}`], metadata: null };
     }
   }
 
-  // Step 3.6: Verify Runtime Snapshot against Authorized Baseline Certificate
-  if (baselinePath) {
-    if (!fs.existsSync(baselinePath)) {
-      status = 'INVALID';
-      diagnostics.push(`Baseline certificate file not found: "${baselinePath}".`);
-    } else {
-      try {
-        const baselineContent = JSON.parse(fs.readFileSync(baselinePath, 'utf8'));
-
-        // Verify baseline cryptographic integrity if integrity block present
-        if (baselineContent.integrity) {
-          const { integrity: _, ...rawBaseline } = baselineContent;
-          const baselineCanon = canonicalize(rawBaseline);
-          const calculatedBaselineHash = crypto.createHash('sha256').update(baselineCanon, 'utf8').digest('hex');
-          const expectedBaselineHash = baselineContent.integrity.certificate_digest || baselineContent.integrity.payload_sha256;
-          if (expectedBaselineHash && calculatedBaselineHash !== expectedBaselineHash) {
-            status = 'INVALID';
-            diagnostics.push(`Baseline certificate integrity verification failed: computed hash (${calculatedBaselineHash.substring(0, 16)}...) does not match expected (${String(expectedBaselineHash).substring(0, 16)}...).`);
-          }
-        }
-
-        const authorizedSha = baselineContent.target_release_sha || (baselineContent.target_system && baselineContent.target_system.commit_sha);
-        const observedSha = unverifiedPayload.observations && unverifiedPayload.observations.artifact && unverifiedPayload.observations.artifact.sha256;
-        if (authorizedSha && observedSha) {
-          if (authorizedSha.toLowerCase() !== observedSha.toLowerCase()) {
-            status = 'INVALID';
-            diagnostics.push(`Runtime artifact digest mismatch: observed SHA-256 (${observedSha.substring(0, 16)}...) does not match authorized release SHA (${authorizedSha.substring(0, 16)}...).`);
-          } else {
-            diagnostics.push(`Runtime artifact digest verified matching authorized baseline (${observedSha.substring(0, 16)}...).`);
-          }
-        }
-
-        // Check running workload execution binding
-        const workloadBinding = unverifiedPayload.observations && unverifiedPayload.observations.artifact && unverifiedPayload.observations.artifact.workload_binding;
-        if (workloadBinding && workloadBinding.status === 'WORKLOAD_PATH_MISMATCH') {
-          status = 'INVALID';
-          diagnostics.push(`Runtime workload execution path mismatch: running workload (${workloadBinding.running_binary || 'unknown'}) does not execute authorized target artifact (${unverifiedPayload.observations.artifact.path || 'unknown'}).`);
-        }
-
-        // Check runtime policy drift
-        const authorizedPolicy = baselineContent.governance && baselineContent.governance.policy_reference && baselineContent.governance.policy_reference.policy_sha256;
-        const observedPolicy = (unverifiedPayload.bindings && unverifiedPayload.bindings.policy_sha256) || unverifiedPayload.policy_sha256;
-        if (authorizedPolicy && observedPolicy && authorizedPolicy.toLowerCase() !== observedPolicy.toLowerCase()) {
-          status = 'INVALID';
-          diagnostics.push(`Runtime policy drift detected: active policy hash (${observedPolicy.substring(0, 16)}...) differs from authorized release policy (${authorizedPolicy.substring(0, 16)}...).`);
-        }
-      } catch (e) {
-        status = 'INVALID';
-        diagnostics.push(`Failed to parse baseline certificate: ${e.message}`);
-      }
-    }
-  }
-
-  // Step 4: Verify Canonical Digest Integrity
-  const integrity = unverifiedPayload.integrity;
-  let signingKeyId = null;
-  let signatureValid = false;
-
-  if (isDsse) {
-    signatureValid = true;
-    signingKeyId = signatureInfo ? signatureInfo.keyid : null;
-  }
-
-  if (!integrity) {
-    if (!isDsse) {
-      status = 'INVALID';
-      diagnostics.push('Artifact missing "integrity" metadata block.');
-    }
-  } else {
-    const { integrity: _, ...rawPayload } = unverifiedPayload;
-    const canonicalString = canonicalize(rawPayload);
-    const calculatedHash = crypto.createHash('sha256').update(canonicalString, 'utf8').digest('hex');
-
-    const expectedDigest = integrity.certificate_digest || integrity.payload_sha256 || integrity.snapshot_digest;
-    if (!expectedDigest) {
-      status = 'INVALID';
-      diagnostics.push('Integrity block missing certificate_digest, payload_sha256, or snapshot_digest.');
-    } else if (calculatedHash !== expectedDigest) {
-      status = 'INVALID';
-      diagnostics.push(`Digest mismatch: calculated RFC 8785 SHA-256 (${calculatedHash}) does not match recorded digest (${expectedDigest}). Artifact payload has been modified!`);
-    } else {
-      diagnostics.push(`Canonical RFC 8785 digest verified (${calculatedHash.substring(0, 16)}...). `);
-    }
-
-    // Step 5: Verify Asymmetric Ed25519 Signature
-    const pki = integrity.pki_signature_extension || integrity.signature;
-    const hasSignature = Boolean(pki && (pki.signature_base64 || pki.sig));
-    signingKeyId = (pki && pki.key_id) || (pubKey ? deriveKeyId(pubKey) : null);
-
-    // Fallback: If no explicit pubKey was supplied, extract public_key_pem from artifact if present
-    let effectivePubKey = pubKey;
-    if (!effectivePubKey && pki && pki.public_key_pem) {
-      effectivePubKey = pki.public_key_pem;
-    }
-
-    if (effectivePubKey) {
-      if (!hasSignature) {
-        status = 'INVALID';
-        diagnostics.push('Signature missing: Public key was provided for verification, but artifact contains no digital signature (signature stripping detected).');
-      } else {
-        const sigBase64 = pki.signature_base64 || pki.sig;
-        const sigVerify = verifySignature(rawPayload, sigBase64, effectivePubKey);
-        if (!sigVerify.valid) {
-          status = 'INVALID';
-          diagnostics.push(`Ed25519 digital signature invalid: ${sigVerify.error}`);
-        } else {
-          signatureValid = true;
-          diagnostics.push(`Ed25519 digital signature verified valid against public key (Key ID: ${signingKeyId || 'DERIVED'}).`);
-          signatureInfo = {
-            type: 'ED25519_DIRECT',
-            keyid: signingKeyId
-          };
-        }
-      }
-    } else if (hasSignature) {
-      diagnostics.push('Warning: Artifact is digitally signed, but no public key was supplied to verify signature.');
-    } else if (integrity.signed === true) {
-      status = 'INVALID';
-      diagnostics.push('Signature missing: Artifact claims integrity.signed=true, but digital signature is absent.');
-    }
-  }
-
-  // Step 6: Independent Trust Anchor Validation
+  // Independent trust anchor store (operator-supplied root of trust)
   let trustAnchorStoreInstance = trustAnchorStore || null;
   if (!trustAnchorStoreInstance && trustAnchorPath) {
     if (!fs.existsSync(trustAnchorPath)) {
-      status = 'INVALID';
-      diagnostics.push(`Trust anchor file not found: "${trustAnchorPath}" (fail-closed).`);
+      fail(`Trust anchor file not found: "${trustAnchorPath}" (fail-closed).`);
     } else {
       try {
         trustAnchorStoreInstance = TrustAnchorStore.loadFromFile(trustAnchorPath);
       } catch (err) {
-        status = 'INVALID';
-        diagnostics.push(`Failed to load independent trust anchor from "${trustAnchorPath}": ${err.message}`);
+        fail(`Failed to load independent trust anchor from "${trustAnchorPath}": ${err.message}`);
+      }
+    }
+  }
+  const trustAnchorRequested = Boolean(trustAnchorStoreInstance || requireTrustAnchor || trustAnchorPath);
+
+  // With no explicit key, the anchored keys are the operator's verification candidates.
+  if (operatorKeys.length === 0 && trustAnchorStoreInstance && typeof trustAnchorStoreInstance.getAnchorKeys === 'function') {
+    for (const a of trustAnchorStoreInstance.getAnchorKeys()) {
+      try {
+        operatorKeys.push(normalizeOperatorKey(a.public_key_pem, `trust anchor ${a.key_id}`));
+      } catch (err) {
+        diagnostics.push(`Skipping unusable trust anchor key ${a.key_id}: ${err.message}`);
       }
     }
   }
 
-  let trustAnchorResult = { checked: false, trusted: true };
-  if (trustAnchorStoreInstance || requireTrustAnchor || trustAnchorPath) {
-    if (!trustAnchorStoreInstance) {
-      status = 'INVALID';
-      diagnostics.push('Independent trust anchor is required by policy, but no trust anchor store was loaded (fail-closed).');
-      trustAnchorResult = { checked: true, trusted: false, reason: 'TRUST_ANCHOR_MISSING' };
+  // Step 3: Unpack payload & verify the signature against operator keys
+  const isDsse = typeof artifact.payloadType === 'string' && typeof artifact.payload === 'string' && Array.isArray(artifact.signatures);
+  let payload = null;            // the signed content (certificate fields / in-toto predicate)
+  let verifiedStatement = null;  // DSSE only
+  let verifiedKey = null;        // { pem, keyId, source }
+  let signatureInfo = null;
+  let claimedKeyId = null;
+
+  if (artifactType === ARTIFACT_TYPES.ATTESTATION && !isDsse) {
+    return { status: 'INVALID', details: ['Artifact type "attestation" requires a DSSE envelope (payloadType, payload, signatures).'], metadata: null };
+  }
+  if (artifactType !== ARTIFACT_TYPES.ATTESTATION && isDsse) {
+    return {
+      status: 'INVALID',
+      details: [`Artifact is a DSSE envelope, not a ${artifactType}. Use --type attestation to verify DSSE envelopes (an attestation is never a release authorization).`],
+      metadata: null
+    };
+  }
+
+  if (isDsse) {
+    claimedKeyId = (artifact.signatures[0] && artifact.signatures[0].keyid) || null;
+    if (operatorKeys.length === 0) {
+      fail('DSSE Envelope requires an operator-supplied Ed25519 public key (--key) or trust anchor store for verification.');
     } else {
-      const anchorCheck = trustAnchorStoreInstance.isKeyTrusted(pubKey || (integrity && integrity.pki_signature_extension && integrity.pki_signature_extension.public_key_pem), signingKeyId);
-      trustAnchorResult = { checked: true, trusted: anchorCheck.trusted, reason: anchorCheck.reason, anchor: anchorCheck.anchor };
+      let lastError = null;
+      for (const key of operatorKeys) {
+        const res = verifyDsseEnvelope(artifact, key.pem);
+        if (res.valid) {
+          verifiedKey = key;
+          verifiedStatement = res.statement;
+          claimedKeyId = res.claimed_keyid || null;
+          signatureInfo = {
+            type: 'DSSE_IN_TOTO',
+            keyid: key.keyId,
+            claimed_keyid: res.claimed_keyid || null,
+            payloadType: res.payloadType,
+            predicateType: (res.statement && res.statement.predicateType) || 'unspecified'
+          };
+          break;
+        }
+        lastError = res.error;
+      }
+      if (!verifiedKey) {
+        fail(`DSSE envelope signature verification failed: ${lastError || 'no operator key verified the envelope'}`);
+      } else {
+        diagnostics.push(`DSSE envelope signature verified against operator key (Key ID: ${verifiedKey.keyId}).`);
+        if (verifiedStatement && verifiedStatement.predicateType) {
+          diagnostics.push(`in-toto Statement v1 unpacked (Predicate Type: ${verifiedStatement.predicateType}).`);
+        }
+        payload = (verifiedStatement && verifiedStatement.predicate && typeof verifiedStatement.predicate === 'object')
+          ? verifiedStatement.predicate
+          : verifiedStatement;
+      }
+    }
+  } else {
+    const integrity = artifact.integrity;
+    const { integrity: _omit, ...rawPayload } = artifact;
+    payload = rawPayload;
+
+    if (!integrity || typeof integrity !== 'object') {
+      fail('Artifact missing "integrity" metadata block.');
+    } else {
+      // Canonical digest (defence in depth — the signature is what establishes authenticity)
+      const digestField = DIGEST_FIELD_BY_TYPE[artifactType];
+      const expectedDigest = integrity[digestField];
+      const calculatedHash = sha256Hex(Buffer.from(canonicalize(rawPayload), 'utf8'));
+      if (!expectedDigest) {
+        const looksLike = Object.keys(DIGEST_FIELD_BY_TYPE).find(t => integrity[DIGEST_FIELD_BY_TYPE[t]]);
+        fail(`Integrity block missing "${digestField}" required for a ${artifactType}.` +
+          (looksLike && looksLike !== artifactType ? ` The artifact looks like a ${looksLike}; it can never authorize a release (use --type ${looksLike} to check its authenticity).` : ''));
+      } else if (calculatedHash !== expectedDigest) {
+        fail(`Digest mismatch: calculated RFC 8785 SHA-256 (${calculatedHash}) does not match recorded digest (${expectedDigest}). Artifact payload has been modified!`);
+      } else {
+        diagnostics.push(`Canonical RFC 8785 digest verified (${calculatedHash.substring(0, 16)}...).`);
+      }
+
+      // Signature: pki_signature_extension (certificates) or signature (evidence/snapshots)
+      const pki = (integrity.pki_signature_extension && integrity.pki_signature_extension.signature_base64)
+        ? integrity.pki_signature_extension
+        : integrity.signature;
+      const sigBase64 = pki && typeof pki === 'object' ? (pki.signature_base64 || pki.sig) : null;
+      claimedKeyId = (pki && typeof pki === 'object' && pki.key_id) || null;
+
+      if (!sigBase64) {
+        fail('Artifact is UNSIGNED (digest-only). A digest can be recomputed by anyone and proves nothing; an Ed25519 signature verifiable with an operator-supplied key is required.');
+      } else if (operatorKeys.length === 0) {
+        fail('Artifact is signed, but no operator-supplied verification key was provided (--key or --trust-anchor). Keys embedded in the artifact are never trusted (fail-closed).');
+      } else {
+        let lastError = null;
+        for (const key of operatorKeys) {
+          const res = verifySignature(rawPayload, sigBase64, key.pem);
+          if (res.valid) {
+            verifiedKey = key;
+            break;
+          }
+          lastError = res.error;
+        }
+        if (!verifiedKey) {
+          fail(`Ed25519 digital signature invalid against every operator-supplied key: ${lastError || 'verification failed'}. Signature verification failed.`);
+        } else {
+          signatureInfo = { type: 'ED25519_DIRECT', keyid: verifiedKey.keyId, claimed_keyid: claimedKeyId };
+          diagnostics.push(`Ed25519 digital signature verified against operator key (Key ID: ${verifiedKey.keyId}).`);
+        }
+      }
+    }
+  }
+
+  const signatureValid = Boolean(verifiedKey);
+  const signingKeyId = verifiedKey ? verifiedKey.keyId : null;
+  if (signatureValid && claimedKeyId && claimedKeyId !== signingKeyId) {
+    diagnostics.push(`Note: artifact claims key id "${claimedKeyId}", but the verifying key's fingerprint is "${signingKeyId}". The claim is ignored.`);
+  }
+
+  if (!payload || typeof payload !== 'object') {
+    return {
+      status: 'INVALID',
+      details: [...diagnostics, 'Payload could not be authenticated or is not a valid JSON object.'],
+      metadata: null
+    };
+  }
+
+  // Step 4: Type-specific authorization & freshness rules
+  let validityWindow = null;
+  if (artifactType === ARTIFACT_TYPES.RELEASE_CERTIFICATE) {
+    if (payload.authorization_status !== AUTHORIZED_STATUS) {
+      fail(`Certificate is NOT a release authorization: authorization_status is "${payload.authorization_status}" (required "${AUTHORIZED_STATUS}"). A correctly signed BLOCKED/unauthorized certificate never authorizes a release.`);
+    } else {
+      diagnostics.push(`Authorization status verified: ${AUTHORIZED_STATUS}.`);
+    }
+
+    validityWindow = evaluateCertificateValidityWindow(payload, {
+      now: nowMs,
+      defaultValidityDays: Number.isFinite(params.maxCertificateValidityDays) ? params.maxCertificateValidityDays : DEFAULT_CERTIFICATE_VALIDITY_DAYS
+    });
+    if (!validityWindow.valid) {
+      fail(`Certificate validity window check FAILED: ${validityWindow.reason}`);
+    } else {
+      diagnostics.push(`Certificate validity window verified (expires ${new Date(validityWindow.expires_at_ms).toISOString()}; source: ${validityWindow.expiry_source}).`);
+    }
+  } else {
+    // Non-certificate artifacts: reject timestamps from the future (clock-skew sanity)
+    const tsField = artifactType === ARTIFACT_TYPES.EVIDENCE ? 'timestamp'
+      : artifactType === ARTIFACT_TYPES.RUNTIME_SNAPSHOT ? 'observed_at' : 'issued_at';
+    const tsValue = payload[tsField];
+    if (tsValue !== undefined) {
+      const tsMs = parseStrictIsoTimestamp(tsValue);
+      if (tsMs === null) {
+        fail(`Artifact ${tsField} is not a strict ISO-8601 timestamp ("${tsValue}").`);
+      } else if (tsMs - nowMs > MAX_CLOCK_SKEW_MS) {
+        fail(`Artifact ${tsField} (${tsValue}) is in the future beyond the clock-skew tolerance.`);
+      }
+    } else if (artifactType !== ARTIFACT_TYPES.ATTESTATION) {
+      fail(`Artifact missing "${tsField}" timestamp.`);
+    }
+    diagnostics.push(`Artifact checked as ${artifactType}; it is NOT a release authorization.`);
+  }
+
+  // Step 5: Physical subject artifact (in-toto subject digest)
+  if (subjectPath) {
+    if (!fs.existsSync(subjectPath)) {
+      fail(`Physical subject artifact not found: "${subjectPath}".`);
+    } else {
+      const calculatedSubjectSha = sha256Hex(fs.readFileSync(subjectPath));
+      const subjectBaseName = path.basename(subjectPath);
+
+      // Only statements covered by the verified signature are considered.
+      const statementList = [];
+      if (isDsse) {
+        if (verifiedStatement && Array.isArray(verifiedStatement.subject)) statementList.push(verifiedStatement);
+      } else if (Array.isArray(payload.statements)) {
+        statementList.push(...payload.statements);
+      }
+
+      let matched = false;
+      let nameMismatch = null;
+      for (const st of statementList) {
+        const subjects = Array.isArray(st && st.subject) ? st.subject : [];
+        for (const sub of subjects) {
+          const recordedSha = sub && sub.digest && sub.digest.sha256;
+          if (recordedSha && recordedSha === calculatedSubjectSha) {
+            matched = true;
+            break;
+          }
+          if (sub && sub.name === subjectBaseName) nameMismatch = recordedSha || '(no sha256 digest)';
+        }
+        if (matched) break;
+      }
+
+      if (matched) {
+        diagnostics.push(`Subject physical artifact integrity verified: "${subjectBaseName}" (${calculatedSubjectSha.substring(0, 16)}...).`);
+      } else if (nameMismatch) {
+        fail(`Subject digest mismatch for "${subjectBaseName}": physical file SHA-256 (${calculatedSubjectSha}) does not match in-toto statement digest (${nameMismatch}).`);
+      } else {
+        fail(`Subject "${subjectBaseName}" (SHA-256 ${calculatedSubjectSha.substring(0, 16)}...) not found in any signed in-toto Statement subject list.`);
+      }
+    }
+  }
+
+  // Step 6: Runtime snapshot vs authorized baseline (baseline must itself verify as a release certificate)
+  if (baselinePath) {
+    const baselineResult = verifyAssuranceArtifact({
+      artifactPath: baselinePath,
+      artifactType: ARTIFACT_TYPES.RELEASE_CERTIFICATE,
+      publicKeyPath,
+      publicKeyPem,
+      trustAnchorPath,
+      trustAnchorStore,
+      requireTrustAnchor,
+      revocationManifestPath,
+      revocationManifest,
+      revocationAuthorityKeyPath,
+      revocationAuthorityPublicKeyPem,
+      requireRevocationCheck,
+      maxCertificateValidityDays: params.maxCertificateValidityDays,
+      now: nowMs
+    });
+    if (baselineResult.status !== 'VALID') {
+      fail(`Baseline certificate verification FAILED: ${baselineResult.details.filter(Boolean).slice(-3).join(' | ')}`);
+    }
+    let baselineContent = null;
+    try {
+      baselineContent = JSON.parse(fs.readFileSync(baselinePath, 'utf8'));
+    } catch (e) {
+      fail(`Failed to parse baseline certificate: ${e.message}`);
+    }
+    if (baselineContent) {
+      const authorizedSha = baselineContent.target_release_sha || getPath(baselineContent, ['target_system', 'commit_sha']);
+      const observedSha = getPath(payload, ['observations', 'artifact', 'sha256']);
+      if (!authorizedSha || !observedSha) {
+        fail('Runtime artifact digest binding cannot be evaluated: baseline or snapshot lacks the artifact digest (fail-closed).');
+      } else if (String(authorizedSha).toLowerCase() !== String(observedSha).toLowerCase()) {
+        fail(`Runtime artifact digest mismatch: observed SHA-256 (${String(observedSha).substring(0, 16)}...) does not match authorized release SHA (${String(authorizedSha).substring(0, 16)}...).`);
+      } else {
+        diagnostics.push(`Runtime artifact digest verified matching authorized baseline (${String(observedSha).substring(0, 16)}...).`);
+      }
+
+      const workloadBinding = getPath(payload, ['observations', 'artifact', 'workload_binding']);
+      if (workloadBinding && workloadBinding.status === 'WORKLOAD_PATH_MISMATCH') {
+        fail(`Runtime workload execution path mismatch: running workload (${workloadBinding.running_binary || 'unknown'}) does not execute authorized target artifact (${getPath(payload, ['observations', 'artifact', 'path']) || 'unknown'}).`);
+      }
+
+      const authorizedPolicy = getPath(baselineContent, ['governance', 'policy_reference', 'policy_sha256']);
+      const observedPolicy = getPath(payload, ['bindings', 'policy_sha256']) || payload.policy_sha256;
+      if (authorizedPolicy && observedPolicy && String(authorizedPolicy).toLowerCase() !== String(observedPolicy).toLowerCase()) {
+        fail(`Runtime policy drift detected: active policy hash (${String(observedPolicy).substring(0, 16)}...) differs from authorized release policy (${String(authorizedPolicy).substring(0, 16)}...).`);
+      }
+    }
+  }
+
+  // Step 7: Independent Trust Anchor validation — bound to the key that VERIFIED the signature
+  let trustAnchorResult = { checked: false, trusted: false, reason: 'NOT_REQUESTED' };
+  if (trustAnchorRequested) {
+    if (!trustAnchorStoreInstance) {
+      fail('Independent trust anchor is required by policy, but no trust anchor store was loaded (fail-closed).');
+      trustAnchorResult = { checked: true, trusted: false, reason: 'TRUST_ANCHOR_MISSING' };
+    } else if (!verifiedKey) {
+      fail('Independent Trust Anchor Verification FAILED: no signature was verified, so no key can be anchored (fail-closed).');
+      trustAnchorResult = { checked: true, trusted: false, reason: 'NO_VERIFIED_KEY' };
+    } else {
+      const anchorCheck = trustAnchorStoreInstance.isKeyTrusted(verifiedKey.pem);
+      trustAnchorResult = { checked: true, trusted: Boolean(anchorCheck.trusted), reason: anchorCheck.reason, anchor: anchorCheck.anchor };
       if (!anchorCheck.trusted) {
-        status = 'INVALID';
-        diagnostics.push(`Independent Trust Anchor Verification FAILED: ${anchorCheck.reason} (Site compromise or rogue key substitution detected).`);
+        fail(`Independent Trust Anchor Verification FAILED: ${anchorCheck.reason} (Site compromise or rogue key substitution detected).`);
       } else {
         diagnostics.push(`Independent Trust Anchor Verified: Key "${signingKeyId}" is anchored in "${trustAnchorStoreInstance.authority}".`);
       }
     }
   }
 
-  // Step 7: Key Revocation Status Evaluation
+  // Step 8: Key revocation (signed manifest from an operator-supplied revocation authority)
   let revocationResult = { checked: false, status: 'UNCHECKED' };
-  let effectiveRevocationManifest = revocationManifest || null;
-  if (!effectiveRevocationManifest && revocationManifestPath) {
-    if (!fs.existsSync(revocationManifestPath)) {
-      status = 'INVALID';
-      diagnostics.push(`Revocation manifest file not found: "${revocationManifestPath}" (fail-closed).`);
+  const revocationRequested = Boolean(requireRevocationCheck || revocationManifestPath || revocationManifest);
+  if (revocationRequested) {
+    let manifestObj = revocationManifest || null;
+    if (!manifestObj && revocationManifestPath) {
+      const r = readJsonFile(revocationManifestPath, 'Revocation manifest');
+      if (r.error) fail(r.error); else manifestObj = r.value;
+    }
+
+    let authorityKey = null;
+    let authorityKeyError = false;
+    try {
+      if (revocationAuthorityPublicKeyPem) {
+        authorityKey = normalizeOperatorKey(revocationAuthorityPublicKeyPem, 'revocationAuthorityPublicKeyPem');
+      } else if (revocationAuthorityKeyPath) {
+        authorityKey = normalizeOperatorKey(loadPublicKeyFromPath(revocationAuthorityKeyPath), revocationAuthorityKeyPath);
+      }
+    } catch (err) {
+      authorityKeyError = true;
+      fail(`Failed to load revocation authority key: ${err.message}`);
+    }
+
+    if (!signingKeyId) {
+      fail('Key Revocation Check FAILED: no verified signing key id; revocation status cannot be established (fail-closed).');
+      revocationResult = { checked: true, status: 'NO_VERIFIED_KEY', valid: false };
+    } else if (!manifestObj) {
+      fail('Key Revocation Check FAILED: a revocation check was required, but no revocation manifest was provided (fail-closed).');
+      revocationResult = { checked: true, status: 'MANIFEST_REQUIRED_MISSING', valid: false };
+    } else if (!authorityKey) {
+      if (!authorityKeyError) {
+        fail('Key Revocation Check FAILED: the revocation manifest cannot be authenticated because no revocation authority key was supplied (--revocation-key) (fail-closed).');
+      }
+      revocationResult = { checked: true, status: 'AUTHORITY_KEY_MISSING', valid: false };
+    } else if (authorityKey.keyId === signingKeyId) {
+      fail('Key Revocation Check FAILED: the revocation authority key must differ from the artifact signing key (a key cannot vouch for its own non-revocation).');
+      revocationResult = { checked: true, status: 'AUTHORITY_KEY_IS_SIGNER', valid: false };
     } else {
-      try {
-        effectiveRevocationManifest = JSON.parse(fs.readFileSync(revocationManifestPath, 'utf8'));
-      } catch (err) {
-        status = 'INVALID';
-        diagnostics.push(`Failed to load key revocation manifest from "${revocationManifestPath}": ${err.message}`);
+      const certIssuedAt = payload.issued_at || payload.timestamp || payload.observed_at || null;
+      const revCheck = checkKeyRevocationStatus(signingKeyId, certIssuedAt, manifestObj, {
+        requireManifest: true,
+        requireSignedManifest: true,
+        authorityPublicKeyPem: authorityKey.pem,
+        issuedAtVerified: signatureValid
+      });
+      revocationResult = { checked: true, ...revCheck };
+      if (!revCheck.valid) {
+        fail(`Key Revocation Check FAILED: ${revCheck.details}`);
+      } else if (revCheck.status === 'HISTORICAL_VALID_RETIRED') {
+        diagnostics.push(`Key Revocation Advisory: ${revCheck.details}`);
+      } else {
+        diagnostics.push(`Key Revocation Check: ${revCheck.details}`);
       }
     }
   }
 
-  if (signingKeyId && (effectiveRevocationManifest || requireRevocationCheck || revocationManifestPath)) {
-    const certIssuedAt = unverifiedPayload.issued_at || (unverifiedPayload.provenance && unverifiedPayload.provenance.timestamp);
-    const revCheck = checkKeyRevocationStatus(signingKeyId, certIssuedAt, effectiveRevocationManifest, {
-      requireManifest: requireRevocationCheck || Boolean(revocationManifestPath)
-    });
-
-    revocationResult = { checked: true, ...revCheck };
-
-    if (!revCheck.valid) {
-      status = 'INVALID';
-      diagnostics.push(`Key Revocation Check FAILED: ${revCheck.details}`);
-    } else if (revCheck.status === 'HISTORICAL_VALID_RETIRED') {
-      diagnostics.push(`Key Revocation Advisory: ${revCheck.details}`);
-    } else if (revCheck.status === 'ACTIVE') {
-      diagnostics.push(`Key Revocation Check: ${revCheck.details}`);
+  // Step 9: Commit binding — every commit field in the signed payload must equal the expected commit
+  const commitPaths = artifactType === ARTIFACT_TYPES.RUNTIME_SNAPSHOT
+    ? [['bindings', 'commit_sha'], ['target_system', 'commit_sha']]
+    : [['target_system', 'commit_sha'], ['provenance', 'commit_sha'], ['commit_sha']];
+  const commitValues = collectStrings(payload, commitPaths);
+  if (isDsse && verifiedStatement && Array.isArray(verifiedStatement.subject)) {
+    for (const sub of verifiedStatement.subject) {
+      const gc = sub && sub.digest && (sub.digest.gitCommit || sub.digest.sha1);
+      if (typeof gc === 'string' && gc) commitValues.push(gc);
     }
   }
-
-  // Step 8: Verify Commit Binding if expectedCommit is specified
-  const targetCommit = (unverifiedPayload.target_system && unverifiedPayload.target_system.commit_sha) ||
-                       (unverifiedPayload.provenance && unverifiedPayload.provenance.commit_sha);
-  
-  if (expectedCommit && targetCommit) {
-    if (targetCommit !== expectedCommit) {
-      status = 'INVALID';
-      diagnostics.push(`Commit SHA mismatch: Evidence evaluated commit "${targetCommit}", but expected commit is "${expectedCommit}".`);
+  const targetCommit = commitValues[0] || null;
+  if (expectedCommit !== undefined && expectedCommit !== null && expectedCommit !== '') {
+    if (commitValues.length === 0) {
+      fail(`Commit binding FAILED: expected commit "${expectedCommit}", but the signed artifact contains no commit SHA (fail-closed).`);
     } else {
-      diagnostics.push(`Commit SHA binding verified: "${targetCommit}".`);
+      const mismatched = commitValues.filter(c => c !== expectedCommit);
+      if (mismatched.length > 0) {
+        fail(`Commit SHA mismatch: Evidence evaluated commit "${mismatched[0]}", but expected commit is "${expectedCommit}".`);
+      } else {
+        diagnostics.push(`Commit SHA binding verified: "${expectedCommit}".`);
+      }
     }
   }
 
-  // Step 9: Verify Policy Binding if expectedPolicyHash is specified
-  const recordedPolicyHash = (unverifiedPayload.governance && unverifiedPayload.governance.policy_reference && unverifiedPayload.governance.policy_reference.policy_sha256) ||
-                             (unverifiedPayload.governance && unverifiedPayload.governance.policy_hash);
-  if (expectedPolicyHash && recordedPolicyHash) {
-    if (recordedPolicyHash !== expectedPolicyHash) {
-      status = 'INVALID';
-      diagnostics.push(`Policy hash mismatch: Evidence evaluated policy hash "${recordedPolicyHash}", expected "${expectedPolicyHash}".`);
+  // Step 10: Policy binding
+  const policyValues = collectStrings(payload, [
+    ['governance', 'policy_reference', 'policy_sha256'],
+    ['governance', 'policy_hash'],
+    ['bindings', 'policy_sha256'],
+    ['policy_sha256']
+  ]);
+  const recordedPolicyHash = policyValues[0] || null;
+  if (expectedPolicyHash !== undefined && expectedPolicyHash !== null && expectedPolicyHash !== '') {
+    if (policyValues.length === 0) {
+      fail(`Policy binding FAILED: expected policy hash "${expectedPolicyHash}", but the signed artifact records no policy hash (fail-closed).`);
     } else {
-      diagnostics.push(`Policy hash binding verified: "${recordedPolicyHash.substring(0, 16)}...".`);
+      const mismatched = policyValues.filter(p => p !== expectedPolicyHash);
+      if (mismatched.length > 0) {
+        fail(`Policy hash mismatch: Evidence evaluated policy hash "${mismatched[0]}", expected "${expectedPolicyHash}".`);
+      } else {
+        diagnostics.push(`Policy hash binding verified: "${String(expectedPolicyHash).substring(0, 16)}...".`);
+      }
     }
   }
 
-  // Step 10: Verify Report Artifacts Integrity (HTML report, SARIF, SBOM)
-  const artifactsMeta = unverifiedPayload.artifacts || {};
+  // Step 11: Report artifacts (HTML report, SARIF, SBOM) — requested files must exist and be bound
+  const artifactsMeta = (payload.artifacts && typeof payload.artifacts === 'object') ? payload.artifacts : {};
+  const checkBoundFile = (filePath, label, recorded, canonicalJson) => {
+    if (!filePath) return;
+    if (!fs.existsSync(filePath)) {
+      fail(`${label} not found: "${filePath}" (fail-closed).`);
+      return;
+    }
+    if (!recorded) {
+      fail(`${label} integrity cannot be verified: the signed artifact records no digest for it (fail-closed).`);
+      return;
+    }
+    let calculated;
+    if (canonicalJson) {
+      const raw = fs.readFileSync(filePath, 'utf8');
+      try {
+        calculated = sha256Hex(Buffer.from(canonicalize(JSON.parse(raw)), 'utf8'));
+      } catch (e) {
+        calculated = sha256Hex(Buffer.from(raw, 'utf8'));
+      }
+    } else {
+      calculated = sha256Hex(fs.readFileSync(filePath));
+    }
+    if (calculated !== recorded) {
+      fail(`${label} has been modified! SHA-256 (${calculated}) !== Recorded (${recorded})`);
+    } else {
+      diagnostics.push(`${label} integrity verified (${calculated.substring(0, 16)}...).`);
+    }
+  };
+  checkBoundFile(reportHtmlPath, 'HTML compliance report', artifactsMeta.compliance_report_html_sha256, false);
+  checkBoundFile(sarifPath, 'SARIF report', artifactsMeta.sarif_sha256, true);
+  checkBoundFile(sbomPath, 'SBOM artifact', artifactsMeta.sbom_cyclonedx_sha256, true);
 
-  if (reportHtmlPath && fs.existsSync(reportHtmlPath)) {
-    const htmlContent = fs.readFileSync(reportHtmlPath);
-    const calculatedHtmlSha = crypto.createHash('sha256').update(htmlContent).digest('hex');
-    const recordedHtmlSha = artifactsMeta.compliance_report_html_sha256;
-    if (recordedHtmlSha && calculatedHtmlSha !== recordedHtmlSha) {
-      status = 'INVALID';
-      diagnostics.push(`HTML compliance report has been modified! SHA-256 (${calculatedHtmlSha}) !== Recorded (${recordedHtmlSha})`);
-    } else if (recordedHtmlSha) {
-      diagnostics.push(`HTML compliance report integrity verified (${calculatedHtmlSha.substring(0, 16)}...). `);
-    }
-  }
-
-  if (sarifPath && fs.existsSync(sarifPath)) {
-    const rawSarif = fs.readFileSync(sarifPath, 'utf8');
-    let calculatedSarifSha;
-    try {
-      calculatedSarifSha = crypto.createHash('sha256').update(canonicalize(JSON.parse(rawSarif)), 'utf8').digest('hex');
-    } catch (e) {
-      calculatedSarifSha = crypto.createHash('sha256').update(rawSarif, 'utf8').digest('hex');
-    }
-    const recordedSarifSha = artifactsMeta.sarif_sha256;
-    if (recordedSarifSha && calculatedSarifSha !== recordedSarifSha) {
-      status = 'INVALID';
-      diagnostics.push(`SARIF report has been modified! SHA-256 (${calculatedSarifSha}) !== Recorded (${recordedSarifSha})`);
-    } else if (recordedSarifSha) {
-      diagnostics.push(`SARIF report integrity verified.`);
-    }
-  }
-
-  if (sbomPath && fs.existsSync(sbomPath)) {
-    const rawSbom = fs.readFileSync(sbomPath, 'utf8');
-    let calculatedSbomSha;
-    try {
-      calculatedSbomSha = crypto.createHash('sha256').update(canonicalize(JSON.parse(rawSbom)), 'utf8').digest('hex');
-    } catch (e) {
-      calculatedSbomSha = crypto.createHash('sha256').update(rawSbom, 'utf8').digest('hex');
-    }
-    const recordedSbomSha = artifactsMeta.sbom_cyclonedx_sha256;
-    if (recordedSbomSha && calculatedSbomSha !== recordedSbomSha) {
-      status = 'INVALID';
-      diagnostics.push(`SBOM artifact has been modified! SHA-256 (${calculatedSbomSha}) !== Recorded (${recordedSbomSha})`);
-    } else if (recordedSbomSha) {
-      diagnostics.push(`SBOM artifact integrity verified.`);
-    }
-  }
-
-  // Step 11: Verify Transparency Log Receipt (Online Rekor or Offline Local Merkle Ledger)
+  // Step 12: Transparency log receipt (online Rekor or offline local Merkle ledger)
   let transparencyReceipt = null;
-  if (transparencyReceiptPath && fs.existsSync(transparencyReceiptPath)) {
-    try {
-      transparencyReceipt = JSON.parse(fs.readFileSync(transparencyReceiptPath, 'utf8'));
-    } catch (e) {
-      status = 'INVALID';
-      diagnostics.push(`Failed to parse transparency receipt: ${e.message}`);
-    }
-  } else if (unverifiedPayload.transparency_receipt || unverifiedPayload.transparency) {
-    transparencyReceipt = unverifiedPayload.transparency_receipt || unverifiedPayload.transparency;
+  if (transparencyReceiptPath) {
+    const r = readJsonFile(transparencyReceiptPath, 'Transparency receipt');
+    if (r.error) fail(`Failed to parse transparency receipt: ${r.error}`); else transparencyReceipt = r.value;
+  } else if (payload.transparency_receipt || payload.transparency) {
+    transparencyReceipt = payload.transparency_receipt || payload.transparency;
   }
 
   let transCheck = null;
@@ -477,22 +687,32 @@ function verifyAssuranceArtifact(params) {
     const { verifyTransparencyReceipt } = require('../transparency/rekor-client');
     transCheck = verifyTransparencyReceipt(transparencyReceipt, artifact);
     if (!transCheck.valid) {
-      status = 'INVALID';
-      diagnostics.push(`Transparency verification FAILED: ${transCheck.details}`);
+      fail(`Transparency verification FAILED: ${transCheck.details}`);
     } else {
       diagnostics.push(`Transparency verification PASSED: [Mode: ${transCheck.mode}, Depth: ${transCheck.verification_depth}] ${transCheck.details}`);
     }
   }
 
+  // Final invariant: nothing is VALID without an operator-verified signature.
+  if (!signatureValid && status === 'VALID') {
+    fail('No operator-verified signature (fail-closed).');
+  }
+
   const metadata = {
-    evaluation_id: unverifiedPayload.evaluation_id || (unverifiedPayload.evaluation_reference && unverifiedPayload.evaluation_reference.evaluation_id),
-    target_project: unverifiedPayload.target_system ? unverifiedPayload.target_system.name : 'Unknown',
-    environment: unverifiedPayload.target_system ? unverifiedPayload.target_system.environment : 'Unknown',
+    artifact_type: artifactType,
+    evaluation_id: payload.evaluation_id || (payload.evaluation_reference && payload.evaluation_reference.evaluation_id),
+    target_project: payload.target_system ? payload.target_system.name : 'Unknown',
+    environment: payload.target_system ? payload.target_system.environment : 'Unknown',
     commit_sha: targetCommit,
-    gate_level: (unverifiedPayload.assessment && unverifiedPayload.assessment.gate_level) || (unverifiedPayload.governance && unverifiedPayload.governance.gate_level),
-    gate_decision: (unverifiedPayload.assessment && unverifiedPayload.assessment.gate_decision) || unverifiedPayload.authorization_status,
-    cqs_score: (unverifiedPayload.assessment && unverifiedPayload.assessment.cqs_display_score) || (unverifiedPayload.metrics_summary && unverifiedPayload.metrics_summary.cqs_display_score),
-    cqs_verdict: (unverifiedPayload.assessment && unverifiedPayload.assessment.cqs_verdict) || (unverifiedPayload.metrics_summary && unverifiedPayload.metrics_summary.final_verdict),
+    policy_sha256: recordedPolicyHash,
+    gate_level: (payload.assessment && payload.assessment.gate_level) || (payload.governance && payload.governance.gate_level),
+    gate_decision: (payload.assessment && payload.assessment.gate_decision) || payload.authorization_status || payload.gate_state,
+    authorization_status: payload.authorization_status || null,
+    release_authorized: artifactType === ARTIFACT_TYPES.RELEASE_CERTIFICATE && status === 'VALID',
+    issued_at: payload.issued_at || null,
+    expires_at: validityWindow && validityWindow.expires_at_ms ? new Date(validityWindow.expires_at_ms).toISOString() : (payload.expires_at || null),
+    cqs_score: (payload.assessment && payload.assessment.cqs_display_score) || (payload.metrics_summary && payload.metrics_summary.cqs_display_score),
+    cqs_verdict: (payload.assessment && payload.assessment.cqs_verdict) || (payload.metrics_summary && payload.metrics_summary.final_verdict),
     signature: signatureInfo,
     transparency: transCheck ? {
       valid: transCheck.valid,
@@ -501,10 +721,11 @@ function verifyAssuranceArtifact(params) {
       details: transCheck.details
     } : null,
     trust_chain: {
-      certificate_id: unverifiedPayload.certificate_id,
+      certificate_id: payload.certificate_id,
       digest_algorithm: 'RFC-8785-JCS / SHA-256',
       signature_verified: signatureValid,
       signing_key_id: signingKeyId,
+      claimed_key_id: claimedKeyId,
       trust_anchor: trustAnchorResult,
       key_revocation: revocationResult,
       chain_status: status === 'VALID' ? 'TRUSTED_AND_VALID' : 'UNTRUSTED_OR_REVOKED'
@@ -519,5 +740,8 @@ function verifyAssuranceArtifact(params) {
 }
 
 module.exports = {
-  verifyAssuranceArtifact
+  verifyAssuranceArtifact,
+  normalizeArtifactType,
+  ARTIFACT_TYPES,
+  AUTHORIZED_STATUS
 };

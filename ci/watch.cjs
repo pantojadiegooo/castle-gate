@@ -6,7 +6,7 @@ const required=[['Castle Gate Central / C4',6263707],['CQS v1.1 Policy Evaluatio
 function rulesOK(rules) {
   return ['deletion','non_fast_forward','pull_request'].every(type=>rules.some(r=>r.type===type)) &&
     rules.some(r=>r.type==='required_status_checks' && r.parameters?.strict_required_status_checks_policy===true &&
-      required.every(([name,id])=>r.parameters.required_status_checks.some(c=>c.context===name && c.integration_id===id)));
+      required.every(([name,id])=>r.parameters.required_status_checks?.some(c=>c.context===name && c.integration_id===id)));
 }
 function authorized(checks,sha,core) {
   return required.every(([name,id])=>{
@@ -39,7 +39,11 @@ function monitor() {
     fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,'| '+label+' | '+(pass?'OK':'REVISAR')+' |\n');
   }
   fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,'## Control de producción\n\n| Control | Estado |\n|---|---|\n');
-  record('Reglas obligatorias de Grupo Castillo',rulesOK(read('rules/branches/main')));
+  const rules=read('rules/branches/main');
+  record('Reglas obligatorias de Grupo Castillo',rulesOK(rules));
+  record('Revisión independiente exigida para main del sitio',rules.some(rule=>rule.type==='pull_request' &&
+    Number.isSafeInteger(rule.parameters?.required_approving_review_count) &&
+    rule.parameters.required_approving_review_count>0 && rule.parameters.require_last_push_approval===true));
   record('Protección de main en Castle Gate',api('castle-gate','branches/main').protected===true);
   const merged=api('castle-gate','commits/'+core+'/pulls');
   record('Cambio de motor integrado mediante PR',merged.some(p=>p.merged_at && p.base.ref==='main' && p.merge_commit_sha===core));

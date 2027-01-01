@@ -1,0 +1,103 @@
+# Castle Gate — continuous production monitoring (EXAMPLE, DISABLED BY DEFAULT)
+#
+# This file is documentation. It lives in docs/examples/, NOT in .github/workflows/, so GitHub
+# never runs it. To adopt it the owner must, deliberately:
+#   1. copy it to .github/workflows/castle-gate-monitor.yml in the repository of their choice;
+#   2. create the repository secrets/variables named below (operator key, optional webhook);
+#   3. uncomment the `schedule:` block (daily) — until then it only runs by manual dispatch;
+#   4. decide where the signed history (state dir) is persisted (artifact, cache or a branch).
+# Nothing in this workflow deploys, rolls back, merges or pushes: alerts only report. The
+# vulnerability step may PREPARE a local remediation branch inside the runner, which is thrown
+# away with the runner unless the owner adds an explicit, reviewed step to publish it as a DRAFT PR.
+
+name: castle-gate-monitor (example)
+
+on:
+  workflow_dispatch:
+    inputs:
+      site_url:
+        description: "Published site to observe (https://...)"
+        required: true
+# schedule:
+#   - cron: "17 11 * * *"   # daily, 05:17 America/Mexico_City (UTC-6)
+
+permissions:
+  contents: read   # read-only: this workflow can never push
+
+concurrency:
+  group: castle-gate-monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SITE_URL: ${{ inputs.site_url }}
+    steps:
+      - uses: actions/checkout@v4            # pin to a full commit SHA when adopting
+      - uses: actions/setup-node@v4          # pin to a full commit SHA when adopting
+        with:
+          node-version: 22
+      - run: npm ci --ignore-scripts
+
+      # Previous signed history (the chain is verified before every append; a broken chain fails the job).
+      - uses: actions/download-artifact@v4   # pin to a full commit SHA when adopting
+        continue-on-error: true
+        with:
+          name: castle-gate-monitor-state
+          path: .castle-monitor/state
+
+      - name: Write operator key (never echoed)
+        run: |
+          umask 077
+          printf '%s' "$CASTLE_GATE_MONITOR_KEY" > "$RUNNER_TEMP/operator-private.pem"
+        env:
+          CASTLE_GATE_MONITOR_KEY: ${{ secrets.CASTLE_GATE_MONITOR_KEY }}
+
+      # Offline vulnerability intel (OSV npm dump + CISA KEV + EPSS), fetched read-only.
+      # Check FIRST's EPSS data page for the current CSV location before adopting.
+      - name: Fetch intel snapshot
+        run: |
+          mkdir -p .castle-monitor/intel/npm
+          curl -fsSL https://osv-vulnerabilities.storage.googleapis.com/npm/all.zip -o "$RUNNER_TEMP/osv-npm.zip"
+          unzip -q -o "$RUNNER_TEMP/osv-npm.zip" -d .castle-monitor/intel/npm
+          curl -fsSL https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json -o .castle-monitor/intel/known_exploited_vulnerabilities.json
+          curl -fsSL https://epss.empiricalsecurity.com/epss_scores-current.csv.gz | gunzip > .castle-monitor/intel/epss.csv
+
+      - name: Observe the published site
+        run: |
+          npx castle-gate monitor run \
+            --site-url "$SITE_URL" \
+            --baseline .castle-monitor/baseline.json \
+            --state-dir .castle-monitor/state \
+            --key "$RUNNER_TEMP/operator-private.pem" \
+            --sbom package-lock.json \
+            --offline-intel .castle-monitor/intel \
+            --alerts-out .castle-monitor/alerts.json
+            # --notify-webhook "$CASTLE_GATE_WEBHOOK_URL"   # opt-in; secret CASTLE_GATE_WEBHOOK_SECRET signs the payload
+            # --ct crtsh                                    # opt-in Certificate Transparency lookup
+            # --max-requests 80                             # raise the budget when the opt-in sensors below are on
+        # Opt-in sensors live in the monitor config signed into the baseline (castle-gate monitor
+        # baseline --config monitor-config.json), not in this command line. All default to false:
+        #   "tls_all_hosts": true,        # certificate of apex, www. and every subdomain
+        #   "tls_each_ip": true,          # certificate of every A/AAAA edge of the site host
+        #   "check_security_txt": true,   # RFC 9116 /.well-known/security.txt
+        #   "check_exposed_files": true   # .env, .git/HEAD, backups... (content signatures only)
+        # Blocklist check runs only if one of these secrets exists (otherwise UNEXECUTED, never PASS):
+        # env:
+        #   CASTLE_GATE_WEB_RISK_API_KEY: ${{ secrets.CASTLE_GATE_WEB_RISK_API_KEY }}
+
+      # operator-public.pem is the PUBLIC half of the operator key, committed next to the baseline.
+      - name: Verify the signed history
+        if: always()
+        run: npx castle-gate monitor verify --state-dir .castle-monitor/state --pubkey .castle-monitor/operator-public.pem
+
+      - uses: actions/upload-artifact@v4     # pin to a full commit SHA when adopting
+        if: always()
+        with:
+          name: castle-gate-monitor-state
+          path: |
+            .castle-monitor/state
+            .castle-monitor/alerts.json
+          retention-days: 90

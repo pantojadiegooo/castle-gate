@@ -3,7 +3,11 @@ on:
   workflow_dispatch:
     inputs:
       approved_sha:
-        description: 'Opcional. Autorizar solo este SHA completo si supera C4. En blanco solo reevalúa y bloquea.'
+        description: 'SHA completo que solicita el propietario. Sin prueba firmada solo reevalúa.'
+        required: false
+        type: string
+      approval_proof:
+        description: 'Prueba firmada fuera de CI. Formato expires.nonce.manifest.signature'
         required: false
         type: string
   schedule:
@@ -34,11 +38,68 @@ jobs:
           CASTLE_GATE_APP_ID: ${{ vars.CASTLE_GATE_APP_ID }}
           CASTLE_GATE_APP_PRIVATE_KEY: ${{ secrets.CASTLE_GATE_APP_PRIVATE_KEY }}
         run: node ci/release-bridge.cjs discover
-  validate:
+  observe:
+    # Commit-bound observation of the DEPLOYED candidate. Never builds or checks out target code.
+    # Each secret is exposed to exactly one step; steps that need none come after them.
     needs: discover
     if: needs.discover.outputs.has_targets == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        sha: ${{ fromJSON(needs.discover.outputs.targets) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - name: Find the Vercel deployment built from this exact commit
+        env:
+          TARGET_SHA: ${{ matrix.sha }}
+          CASTLE_VERCEL_PROJECT_ID: ${{ vars.CASTLE_VERCEL_PROJECT_ID }}
+          CASTLE_VERCEL_TEAM_ID: ${{ vars.CASTLE_VERCEL_TEAM_ID }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+        run: node ci/observe.cjs deployment "$TARGET_SHA"
+      - name: CrUX field data for the production origin
+        env:
+          TARGET_SHA: ${{ matrix.sha }}
+          CRUX_API_KEY: ${{ secrets.CRUX_API_KEY }}
+        run: node ci/observe.cjs crux "$TARGET_SHA"
+      - name: Install pinned Lighthouse (no secrets)
+        env:
+          TARGET_SHA: ${{ matrix.sha }}
+        run: node ci/observe.cjs install-lighthouse "$TARGET_SHA"
+      - name: Exchange the bypass secret for a deployment-scoped cookie
+        env:
+          TARGET_SHA: ${{ matrix.sha }}
+          CASTLE_LIVE_BYPASS_HEADER_VALUE: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: node ci/observe.cjs bypass-cookie "$TARGET_SHA"
+      - name: Lighthouse, 3 mobile navigation runs with the runner Chrome (no secrets)
+        env:
+          TARGET_SHA: ${{ matrix.sha }}
+        run: |
+          export CHROME_PATH="$(command -v google-chrome || command -v google-chrome-stable || true)"
+          node ci/observe.cjs lighthouse "$TARGET_SHA"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: observe-${{ matrix.sha }}-${{ github.run_attempt }}
+          path: observe/
+          if-no-files-found: warn
+          retention-days: 14
+  validate:
+    needs: [discover, observe]
+    if: always() && needs.discover.result == 'success' && needs.discover.outputs.has_targets == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       max-parallel: 4
@@ -53,9 +114,21 @@ jobs:
           node-version: 22
       - run: npm ci --ignore-scripts
       - run: node --test ci/*.test.cjs
-      - name: Validate exact source with private Castle Gate
+      - id: observed
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        continue-on-error: true
+        with:
+          name: observe-${{ matrix.sha }}-${{ github.run_attempt }}
+          path: observe
+      - name: Build exact source in an isolated container (no secrets)
         env:
           TARGET_SHA: ${{ matrix.sha }}
+        run: node ci/release-bridge.cjs prepare "$TARGET_SHA"
+      - name: Validate exact source with private Castle Gate
+        if: always()
+        env:
+          TARGET_SHA: ${{ matrix.sha }}
+          CASTLE_LIVE_BYPASS_HEADER_VALUE: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
         run: node ci/release-bridge.cjs validate "$TARGET_SHA"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
@@ -98,6 +171,8 @@ jobs:
           DOWNLOAD_OUTCOME: ${{ steps.evidence.outcome }}
           TARGET_SHA: ${{ matrix.sha }}
           APPROVED_SHA: ${{ inputs.approved_sha }}
+          APPROVAL_PROOF: ${{ inputs.approval_proof }}
+          APPROVER_PUBLIC_KEY: ${{ vars.CASTLE_APPROVER_PUBLIC_KEY }}
           CASTLE_GATE_APP_ID: ${{ vars.CASTLE_GATE_APP_ID }}
           CASTLE_GATE_APP_PRIVATE_KEY: ${{ secrets.CASTLE_GATE_APP_PRIVATE_KEY }}
         run: node ci/release-bridge.cjs publish "$TARGET_SHA"

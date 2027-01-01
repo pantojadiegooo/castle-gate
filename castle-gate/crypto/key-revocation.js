@@ -13,6 +13,7 @@ const crypto = require('crypto');
 const { canonicalize, canonicalHash } = require('./canonicalizer');
 const { signPayload, verifySignature } = require('./signer');
 const { deriveKeyId } = require('./signing-key');
+const { parseStrictIsoTimestamp } = require('./timestamps');
 
 const REVOCATION_SCHEMA = '1.0.0-revocation';
 
@@ -93,12 +94,17 @@ function createRevocationManifest(revocations = [], signingPrivateKeyPem, option
 
 /**
  * Validates the cryptographic integrity and digital signature of a Revocation Manifest.
- * 
+ *
+ * Whenever an authority public key is supplied, or options.requireSignature is set, the
+ * manifest MUST carry a signature that verifies against that authority key (fail-closed).
+ * An unsigned manifest can only ever pass when the caller explicitly asked for neither.
+ *
  * @param {Object|string} manifest Manifest object or JSON string
- * @param {string} [authorityPublicKeyPem] Optional authority public key to verify signature
- * @returns {Object} { valid: boolean, error?: string, manifest?: Object }
+ * @param {string} [authorityPublicKeyPem] Revocation authority public key
+ * @param {Object} [options] { requireSignature: boolean }
+ * @returns {Object} { valid: boolean, error?: string, manifest?: Object, signature_verified?: boolean }
  */
-function validateRevocationManifest(manifest, authorityPublicKeyPem = null) {
+function validateRevocationManifest(manifest, authorityPublicKeyPem = null, options = {}) {
   let parsedManifest = manifest;
   if (typeof manifest === 'string') {
     try {
@@ -128,24 +134,47 @@ function validateRevocationManifest(manifest, authorityPublicKeyPem = null) {
     };
   }
 
-  // If authority public key is supplied, verify signature
-  if (authorityPublicKeyPem && integrity.signature && integrity.signature.signature_base64) {
-    const sigVerify = verifySignature(rawPayload, integrity.signature.signature_base64, authorityPublicKeyPem);
-    if (!sigVerify.valid) {
-      return { valid: false, error: `Revocation manifest digital signature invalid: ${sigVerify.error}` };
-    }
+  if (parsedManifest.schema_version !== REVOCATION_SCHEMA) {
+    return { valid: false, error: `Unsupported revocation manifest schema "${parsedManifest.schema_version}" (expected "${REVOCATION_SCHEMA}").` };
+  }
+  if (!Array.isArray(parsedManifest.revocations)) {
+    return { valid: false, error: 'Revocation manifest "revocations" must be an array.' };
   }
 
-  return { valid: true, manifest: parsedManifest };
+  const mustVerifySignature = Boolean(authorityPublicKeyPem) || options.requireSignature === true;
+  if (!mustVerifySignature) {
+    return { valid: true, manifest: parsedManifest, signature_verified: false };
+  }
+  if (!authorityPublicKeyPem) {
+    return { valid: false, error: 'Revocation manifest signature is required, but no revocation authority public key was supplied (fail-closed).' };
+  }
+  const sigB64 = integrity.signature && integrity.signature.signature_base64;
+  if (!sigB64) {
+    return { valid: false, error: 'Revocation manifest is UNSIGNED; a signed manifest from the revocation authority is required (fail-closed).' };
+  }
+  const sigVerify = verifySignature(rawPayload, sigB64, authorityPublicKeyPem);
+  if (!sigVerify.valid) {
+    return { valid: false, error: `Revocation manifest digital signature invalid: ${sigVerify.error}` };
+  }
+
+  return { valid: true, manifest: parsedManifest, signature_verified: true };
 }
 
 /**
  * Evaluates the revocation status of a specific signing key against a Revocation Manifest.
- * 
+ *
+ * Temporal rules (fail-closed):
+ *  - A key revoked with reason KEY_COMPROMISE invalidates EVERY certificate it signed,
+ *    regardless of the certificate's claimed issued_at (an attacker holding the key can
+ *    backdate anything they sign).
+ *  - For other reasons, a certificate issued strictly before revoked_at keeps historical
+ *    validity ONLY when the caller asserts issued_at came from a verified signature
+ *    (options.issuedAtVerified === true). Otherwise the key is treated as revoked.
+ *
  * @param {string} keyId Key identifier to check
  * @param {string} [certificateIssuedAt] ISO timestamp when certificate was issued
  * @param {Object|string} [manifest] Revocation manifest object or path
- * @param {Object} [options] { authorityPublicKeyPem, requireManifest: boolean }
+ * @param {Object} [options] { authorityPublicKeyPem, requireManifest, requireSignedManifest, issuedAtVerified }
  * @returns {Object} { status: 'ACTIVE'|'REVOKED'|'HISTORICAL_VALID_RETIRED'|'UNCHECKED'|'MANIFEST_CORRUPT', valid: boolean, details: string, revocation?: Object }
  */
 function checkKeyRevocationStatus(keyId, certificateIssuedAt = null, manifest = null, options = {}) {
@@ -186,7 +215,9 @@ function checkKeyRevocationStatus(keyId, certificateIssuedAt = null, manifest = 
   }
 
   // Validate manifest integrity first (Fail-Closed)
-  const validation = validateRevocationManifest(manifestObj, options.authorityPublicKeyPem);
+  const validation = validateRevocationManifest(manifestObj, options.authorityPublicKeyPem, {
+    requireSignature: options.requireSignedManifest === true
+  });
   if (!validation.valid) {
     return {
       status: 'MANIFEST_CORRUPT',
@@ -208,11 +239,22 @@ function checkKeyRevocationStatus(keyId, certificateIssuedAt = null, manifest = 
     };
   }
 
-  // Key is in revocation list — evaluate temporal scope
-  const certTimestamp = certificateIssuedAt ? new Date(certificateIssuedAt).getTime() : Date.now();
-  const revokedTimestamp = new Date(foundRevocation.revoked_at).getTime();
+  // Key compromise: nothing signed by this key can be trusted, whatever date it claims.
+  const reason = String(foundRevocation.revocation_reason || 'KEY_COMPROMISE').toUpperCase();
+  if (reason === 'KEY_COMPROMISE' || reason === 'COMPROMISE' || reason === 'KEYCOMPROMISE') {
+    return {
+      status: 'REVOKED',
+      valid: false,
+      details: `Signing key "${keyId}" was REVOKED for KEY_COMPROMISE on ${foundRevocation.revoked_at}; every certificate signed by it is invalid regardless of its issued_at.`,
+      revocation: foundRevocation
+    };
+  }
 
-  if (isNaN(certTimestamp) || isNaN(revokedTimestamp)) {
+  // Key is in revocation list — evaluate temporal scope
+  const certTimestamp = certificateIssuedAt ? parseStrictIsoTimestamp(certificateIssuedAt) : Date.now();
+  const revokedTimestamp = parseStrictIsoTimestamp(foundRevocation.revoked_at);
+
+  if (certTimestamp === null || revokedTimestamp === null) {
     return {
       status: 'INVALID_TIMESTAMP',
       valid: false,
@@ -236,6 +278,15 @@ function checkKeyRevocationStatus(keyId, certificateIssuedAt = null, manifest = 
       status: 'REVOKED',
       valid: false,
       details: `Signing key "${keyId}" was REVOKED on ${foundRevocation.revoked_at} prior to certificate issuance (${certificateIssuedAt}). Release unauthorized.`,
+      revocation: foundRevocation
+    };
+  }
+
+  if (options.issuedAtVerified !== true) {
+    return {
+      status: 'REVOKED',
+      valid: false,
+      details: `Signing key "${keyId}" was revoked on ${foundRevocation.revoked_at}; the certificate's issued_at (${certificateIssuedAt}) is not covered by a verified signature, so historical validity cannot be granted (fail-closed).`,
       revocation: foundRevocation
     };
   }

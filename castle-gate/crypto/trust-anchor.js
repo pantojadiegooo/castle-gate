@@ -12,6 +12,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { canonicalize, canonicalHash } = require('./canonicalizer');
 const { deriveKeyId } = require('./signing-key');
+const { parseStrictIsoTimestamp } = require('./timestamps');
 
 const TRUST_ANCHOR_SCHEMA = '1.0.0-trust-anchor';
 
@@ -42,8 +43,17 @@ class TrustAnchorStore {
       throw new Error('[Trust Anchor] Anchor must contain public_key_pem');
     }
 
-    const pubKeyPem = anchor.public_key_pem.trim();
-    const keyId = anchor.key_id || deriveKeyId(pubKeyPem);
+    const pubKeyPem = String(anchor.public_key_pem).trim();
+    const pubKeyObj = crypto.createPublicKey(pubKeyPem);
+    if (pubKeyObj.asymmetricKeyType !== 'ed25519') {
+      throw new Error(`[Trust Anchor] Anchor key must be ed25519 (got "${pubKeyObj.asymmetricKeyType}").`);
+    }
+    // The anchor key_id is ALWAYS derived from the anchored public key. A declared
+    // key_id that does not match the key it accompanies is rejected outright.
+    const keyId = deriveKeyId(pubKeyObj);
+    if (anchor.key_id && anchor.key_id !== keyId) {
+      throw new Error(`[Trust Anchor] Declared key_id "${anchor.key_id}" does not match the fingerprint of its public key ("${keyId}").`);
+    }
 
     const anchorEntry = {
       key_id: keyId,
@@ -77,9 +87,23 @@ class TrustAnchorStore {
       };
     }
 
+    // When a public key is supplied the lookup is bound to ITS fingerprint; a
+    // caller/artifact-declared keyId can never substitute for the actual key.
     let targetKeyId = keyId;
-    if (!targetKeyId && publicKeyPem) {
-      targetKeyId = deriveKeyId(publicKeyPem);
+    if (publicKeyPem) {
+      let derived;
+      try {
+        derived = deriveKeyId(publicKeyPem);
+      } catch (err) {
+        return { trusted: false, reason: `Unparseable public key for trust anchor check: ${err.message}` };
+      }
+      if (keyId && keyId !== derived) {
+        return {
+          trusted: false,
+          reason: `Declared key id "${keyId}" does not match the fingerprint of the verifying key ("${derived}").`
+        };
+      }
+      targetKeyId = derived;
     }
 
     if (!targetKeyId) {
@@ -105,12 +129,17 @@ class TrustAnchorStore {
       }
     }
 
-    // Check validity window
-    const now = new Date().toISOString();
-    if (anchor.valid_from && now < anchor.valid_from) {
+    // Check validity window (strict timestamps, fail-closed)
+    const nowMs = Date.now();
+    const fromMs = parseStrictIsoTimestamp(anchor.valid_from);
+    const untilMs = parseStrictIsoTimestamp(anchor.valid_until);
+    if (fromMs === null || untilMs === null) {
+      return { trusted: false, reason: `Trust anchor for "${targetKeyId}" has an invalid validity window (fail-closed).` };
+    }
+    if (nowMs < fromMs) {
       return { trusted: false, reason: `Trust anchor for "${targetKeyId}" is not yet active (valid from ${anchor.valid_from}).` };
     }
-    if (anchor.valid_until && now > anchor.valid_until) {
+    if (nowMs >= untilMs) {
       return { trusted: false, reason: `Trust anchor for "${targetKeyId}" has expired (valid until ${anchor.valid_until}).` };
     }
 
@@ -119,6 +148,14 @@ class TrustAnchorStore {
       anchor: anchor,
       trust_level: anchor.trust_level
     };
+  }
+
+  /**
+   * Returns the anchored public keys (operator trust roots) as verification candidates.
+   * @returns {Array<{ key_id: string, public_key_pem: string }>}
+   */
+  getAnchorKeys() {
+    return Array.from(this.anchors.values()).map(a => ({ key_id: a.key_id, public_key_pem: a.public_key_pem }));
   }
 
   /**

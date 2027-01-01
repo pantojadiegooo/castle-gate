@@ -93,7 +93,11 @@ function createBoundEvidenceArtifact(params) {
       cqs_raw_score: (cqs_result.summary && cqs_result.summary.cqs_raw_score) ?? null,
       cqs_display_score: (cqs_result.summary && cqs_result.summary.cqs_display_score) ?? null,
       cqs_verdict: (cqs_result.summary && cqs_result.summary.final_verdict) || 'UNSPECIFIED',
-      gate_breakers_status: (cqs_result.gate_breakers && cqs_result.gate_breakers.status) || 'CLEARED'
+      gate_breakers_status: (cqs_result.gate_breakers && cqs_result.gate_breakers.status) || 'CLEARED',
+      // Applicable-weight coverage, N/A provenance and the coverage plan (scan_integrity lives in gate_evidence).
+      evidence_coverage: gate_decision.evidence_completeness
+        ? (({ scan_integrity, ...rest }) => rest)(gate_decision.evidence_completeness) // eslint-disable-line no-unused-vars
+        : null
     },
     controls: raw_evidence || {},
     gate_evidence: gate_evidence || {},

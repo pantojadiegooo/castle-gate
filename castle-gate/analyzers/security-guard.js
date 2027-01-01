@@ -76,11 +76,28 @@ function validatePathWithinWorkspace(workspaceDir, targetPath) {
 }
 
 /**
+ * Limit types reported by safeDiscoverFiles. Every one of them means the scan did NOT
+ * see the whole workspace, so callers must treat the evidence as incomplete (fail closed).
+ */
+const LIMIT_TYPES = Object.freeze({
+  ROOT_UNRESOLVABLE: 'ROOT_UNRESOLVABLE',
+  MAX_TOTAL_FILES: 'MAX_TOTAL_FILES',
+  MAX_DIRECTORY_DEPTH: 'MAX_DIRECTORY_DEPTH',
+  MAX_FILE_SIZE: 'MAX_FILE_SIZE',
+  INACCESSIBLE_DIRECTORY: 'INACCESSIBLE_DIRECTORY',
+  UNSTATABLE_ENTRY: 'UNSTATABLE_ENTRY',
+  SYMLINK_ESCAPE: 'SYMLINK_ESCAPE'
+});
+
+/**
  * Traverses directory tree safely enforcing symlink isolation, depth caps, and file count limits.
- * 
+ *
+ * Any limit that prevents a complete traversal is reported in `limits_hit` (structured) and
+ * `truncated: true`. Limits never silently drop content: callers decide, and the gate fails closed.
+ *
  * @param {string} rootDir 
  * @param {Object} options { ignoredDirs, ignoredExtensions, allowedExtensions, maxFiles, maxDepth }
- * @returns {Object} { files: Array<string>, warnings: Array<string> }
+ * @returns {Object} { files: Array<string>, warnings: Array<string>, limits_hit: Array<Object>, truncated: boolean }
  */
 function safeDiscoverFiles(rootDir, options = {}) {
   const limits = { ...DEFAULT_RESOURCE_LIMITS, ...options };
@@ -92,23 +109,44 @@ function safeDiscoverFiles(rootDir, options = {}) {
 
   const files = [];
   const warnings = [];
+  const limitsHit = [];
+  let fileLimitRecorded = false;
+
+  const hit = (type, limit, at, message) => {
+    limitsHit.push({ type, limit, path: at || null });
+    warnings.push(message);
+  };
 
   let realWorkspace;
   try {
     realWorkspace = fs.realpathSync(path.resolve(rootDir));
   } catch (err) {
-    warnings.push(`Cannot resolve root workspace: ${err.message}`);
-    return { files: [], warnings };
+    hit(LIMIT_TYPES.ROOT_UNRESOLVABLE, null, String(rootDir), `Cannot resolve root workspace: ${err.message}`);
+    return { files: [], warnings, limits_hit: limitsHit, truncated: true };
   }
 
-  function traverse(currentDir, currentDepth) {
-    if (files.length >= maxFiles) {
-      warnings.push(`Maximum file limit reached (${maxFiles} files). Scan truncated for DoS defense.`);
-      return;
+  const recordFileLimit = (at) => {
+    if (!fileLimitRecorded) {
+      fileLimitRecorded = true;
+      hit(LIMIT_TYPES.MAX_TOTAL_FILES, maxFiles, at, `Maximum file limit reached (${maxFiles} files). Scan truncated for DoS defense.`);
     }
+  };
 
+  const isCandidate = (name) => {
+    const ext = path.extname(name).toLowerCase();
+    const baseName = name.toLowerCase();
+    if (ignoredExts.has(ext)) return false;
+    return !allowedExts ||
+      allowedExts.has(ext) ||
+      allowedExts.has(baseName) ||
+      (baseName.startsWith('.env') && allowedExts.has('.env')) ||
+      (baseName === '_headers' && (allowedExts.has('_headers') || allowedExts.has('.env') || allowedExts.has('.json')));
+  };
+
+  function traverse(currentDir, currentDepth) {
+    if (fileLimitRecorded) return;
     if (currentDepth > maxDepth) {
-      warnings.push(`Maximum directory depth reached (${maxDepth} levels) at "${currentDir}". Subtree skipped.`);
+      hit(LIMIT_TYPES.MAX_DIRECTORY_DEPTH, maxDepth, currentDir, `Maximum directory depth reached (${maxDepth} levels) at "${currentDir}". Subtree skipped.`);
       return;
     }
 
@@ -116,7 +154,7 @@ function safeDiscoverFiles(rootDir, options = {}) {
     try {
       entries = fs.readdirSync(currentDir, { withFileTypes: true });
     } catch (err) {
-      warnings.push(`Inaccessible directory: "${currentDir}" (${err.message})`);
+      hit(LIMIT_TYPES.INACCESSIBLE_DIRECTORY, null, currentDir, `Inaccessible directory: "${currentDir}" (${err.message})`);
       return;
     }
 
@@ -124,15 +162,14 @@ function safeDiscoverFiles(rootDir, options = {}) {
     entries.sort((a, b) => a.name.localeCompare(b.name));
 
     for (const entry of entries) {
-      if (files.length >= maxFiles) break;
-
+      if (fileLimitRecorded) return;
       const itemPath = path.join(currentDir, entry.name);
 
       // Check symlink containment
       if (entry.isSymbolicLink()) {
         const containment = validatePathWithinWorkspace(realWorkspace, itemPath);
         if (!containment.safe) {
-          warnings.push(`Symlink traversal blocked: "${itemPath}" -> "${containment.realPath}"`);
+          hit(LIMIT_TYPES.SYMLINK_ESCAPE, null, itemPath, `Symlink traversal blocked: "${itemPath}" -> "${containment.realPath}"`);
           continue;
         }
       }
@@ -141,6 +178,7 @@ function safeDiscoverFiles(rootDir, options = {}) {
       try {
         stat = fs.statSync(itemPath);
       } catch (err) {
+        hit(LIMIT_TYPES.UNSTATABLE_ENTRY, null, itemPath, `Unreadable entry: "${itemPath}" (${err.message})`);
         continue;
       }
 
@@ -149,23 +187,19 @@ function safeDiscoverFiles(rootDir, options = {}) {
           traverse(itemPath, currentDepth + 1);
         }
       } else if (stat.isFile()) {
+        // Filter by extension first: a large ignored asset (video, archive) is not scan content.
+        if (!isCandidate(entry.name)) continue;
+
         if (stat.size > limits.MAX_FILE_SIZE_BYTES) {
-          warnings.push(`File exceeds maximum size limit (${(stat.size / 1024 / 1024).toFixed(2)} MB > ${(limits.MAX_FILE_SIZE_BYTES / 1024 / 1024)} MB): "${itemPath}". Skipped.`);
+          hit(LIMIT_TYPES.MAX_FILE_SIZE, limits.MAX_FILE_SIZE_BYTES, itemPath, `File exceeds maximum size limit (${(stat.size / 1024 / 1024).toFixed(2)} MB > ${(limits.MAX_FILE_SIZE_BYTES / 1024 / 1024)} MB): "${itemPath}". Skipped.`);
           continue;
         }
 
-        const ext = path.extname(entry.name).toLowerCase();
-        const baseName = entry.name.toLowerCase();
-
-        if (!ignoredExts.has(ext)) {
-          if (!allowedExts ||
-              allowedExts.has(ext) ||
-              allowedExts.has(baseName) ||
-              (baseName.startsWith('.env') && allowedExts.has('.env')) ||
-              (baseName === '_headers' && (allowedExts.has('_headers') || allowedExts.has('.env') || allowedExts.has('.json')))) {
-            files.push(itemPath);
-          }
+        if (files.length >= maxFiles) {
+          recordFileLimit(itemPath);
+          return; // scan is already incomplete; stop walking (DoS defense)
         }
+        files.push(itemPath);
       }
     }
   }
@@ -174,7 +208,9 @@ function safeDiscoverFiles(rootDir, options = {}) {
 
   return {
     files: files.sort(),
-    warnings
+    warnings,
+    limits_hit: limitsHit,
+    truncated: limitsHit.length > 0
   };
 }
 
@@ -194,6 +230,7 @@ function safeRegexTest(regex, text, maxLineLength = DEFAULT_RESOURCE_LIMITS.MAX_
 
 module.exports = {
   DEFAULT_RESOURCE_LIMITS,
+  LIMIT_TYPES,
   validatePathWithinWorkspace,
   safeDiscoverFiles,
   safeRegexTest

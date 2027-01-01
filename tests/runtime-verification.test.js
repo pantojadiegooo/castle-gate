@@ -28,6 +28,23 @@ const { evaluateRuntimeRules } = require('../castle-gate/policy/runtime-evaluato
 const { verifyAssuranceArtifact } = require('../castle-gate/verifier/castle-verify');
 const { EvidenceLedger } = require('../castle-gate/evidence/evidence-chain');
 
+// Signs a payload as Castle Gate does (Ed25519 over RFC 8785) so castle-verify can authenticate it
+// against an operator-supplied key. Unsigned, digest-only artifacts are always INVALID.
+function signRuntimeTestBaseline(rawCert, keys) {
+  const signed = gate.signPayload(rawCert, keys.privateKeyPem);
+  return {
+    ...rawCert,
+    integrity: {
+      certificate_digest: signed.canonical_sha256,
+      pki_signature_extension: { enabled: true, algorithm: 'ed25519', signature_base64: signed.signature_base64 }
+    }
+  };
+}
+function signRuntimeTestSnapshot(snap, keys) {
+  const { integrity, ...raw } = snap;
+  return { ...snap, integrity: { ...integrity, signed: true, signature: gate.signPayload(raw, keys.privateKeyPem) } };
+}
+
 describe('Castle Gate — Phase 4: Runtime Verification & Drift Detection', () => {
 
   // =========================================================================
@@ -489,22 +506,21 @@ describe('Castle Gate — Phase 4: Runtime Verification & Drift Detection', () =
     const passFile = path.resolve(__dirname, '../package.json');
     const passSha = observeArtifact(passFile).sha256;
 
+    const operatorKeys = gate.generateKeyPair();
     const fakeCertRaw = {
       certificate_id: 'REL-CERT-TEST-01',
+      authorization_status: 'AUTHORIZED_FOR_RELEASE',
+      issued_at: new Date().toISOString(),
       target_release_sha: passSha,
       target_system: { environment: 'production' }
     };
-    const certDigest = crypto.createHash('sha256').update(gate.canonicalize(fakeCertRaw), 'utf8').digest('hex');
-    const fakeCert = {
-      ...fakeCertRaw,
-      integrity: { certificate_digest: certDigest }
-    };
+    const fakeCert = signRuntimeTestBaseline(fakeCertRaw, operatorKeys);
 
-    const snap = createRuntimeSnapshot({
+    const snap = signRuntimeTestSnapshot(createRuntimeSnapshot({
       target_name: 'test-target',
       environment: 'production',
       artifact: passFile
-    });
+    }), operatorKeys);
 
     try {
       fs.writeFileSync(tempCertPath, JSON.stringify(fakeCert), 'utf8');
@@ -512,6 +528,8 @@ describe('Castle Gate — Phase 4: Runtime Verification & Drift Detection', () =
 
       const verification = verifyAssuranceArtifact({
         artifactPath: tempSnapshotPath,
+        artifactType: 'runtime-snapshot',
+        publicKeyPem: operatorKeys.publicKeyPem,
         baselinePath: tempCertPath
       });
 
@@ -528,22 +546,21 @@ describe('Castle Gate — Phase 4: Runtime Verification & Drift Detection', () =
     const tempSnapshotPath = path.join(os.tmpdir(), `snap-runtime-mismatch-${Date.now()}.json`);
     const passFile = path.resolve(__dirname, '../package.json');
 
+    const operatorKeys = gate.generateKeyPair();
     const fakeCertRaw = {
       certificate_id: 'REL-CERT-TEST-02',
+      authorization_status: 'AUTHORIZED_FOR_RELEASE',
+      issued_at: new Date().toISOString(),
       target_release_sha: 'e'.repeat(64), // Authorized digest different!
       target_system: { environment: 'production' }
     };
-    const certDigest = crypto.createHash('sha256').update(gate.canonicalize(fakeCertRaw), 'utf8').digest('hex');
-    const fakeCert = {
-      ...fakeCertRaw,
-      integrity: { certificate_digest: certDigest }
-    };
+    const fakeCert = signRuntimeTestBaseline(fakeCertRaw, operatorKeys);
 
-    const snap = createRuntimeSnapshot({
+    const snap = signRuntimeTestSnapshot(createRuntimeSnapshot({
       target_name: 'test-target',
       environment: 'production',
       artifact: passFile
-    });
+    }), operatorKeys);
 
     try {
       fs.writeFileSync(tempCertPath, JSON.stringify(fakeCert), 'utf8');
@@ -551,6 +568,8 @@ describe('Castle Gate — Phase 4: Runtime Verification & Drift Detection', () =
 
       const verification = verifyAssuranceArtifact({
         artifactPath: tempSnapshotPath,
+        artifactType: 'runtime-snapshot',
+        publicKeyPem: operatorKeys.publicKeyPem,
         baselinePath: tempCertPath
       });
 
