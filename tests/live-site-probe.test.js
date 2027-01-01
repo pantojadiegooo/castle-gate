@@ -131,11 +131,11 @@ function makeTarget(vercelHeaders) {
   return dir;
 }
 
-async function scan(extraArgs, { dir } = {}) {
+async function scan(extraArgs, { dir, level = 'C4' } = {}) {
   const target = dir || makeTarget();
   const out = tmp('out-');
   let info = null;
-  const code = await runCli(['scan', '--dir', target, '--level', 'C4', '--offline', '--json', '--output-dir', out, ...extraArgs], {
+  const code = await runCli(['scan', '--dir', target, '--level', level, '--offline', '--json', '--output-dir', out, ...extraArgs], {
     onScanComplete: (i) => { info = i; }
   });
   return { code, execution: info && info.execution };
@@ -157,6 +157,40 @@ after(async () => {
 });
 
 describe('Castle Gate — live-site sensor', () => {
+
+  describe('C1 basic certificate check (the most basic level still verifies the certificate)', () => {
+    const sec011 = (execution) => execution.evidence_package.evidence['SEC-01.1'];
+    const blockers = (execution) => execution.gate_decision.blockers;
+
+    it('C1 without --live: SEC-01.1 has no evidence, so C1 cannot pass', async () => {
+      const { execution } = await scan([], { level: 'C1' });
+      assert.notStrictEqual(execution.gate_decision.gate_state, 'PASSED');
+      assert.ok(blockers(execution).some(b => b.type === 'REQUIRED_CONTROL_UNEXECUTED' && b.controls.includes('SEC-01.1')), 'SEC-01.1 is a required C1 control');
+    });
+
+    it('C1 with a valid certificate: SEC-01.1 PASS from the live probe', { skip: NO_OPENSSL }, async () => {
+      const port = await httpsSite();
+      const { execution } = await scan(['--live', '--site-url', `https://localhost:${port}/`, '--live-ca', PKI.caPath], { level: 'C1' });
+      assert.strictEqual(sec011(execution).status, 'PASS', sec011(execution).details);
+      assert.strictEqual(sec011(execution).ingested_from, '--live');
+      assert.ok(!blockers(execution).some(b => (b.controls || []).includes('SEC-01.1') || b.code === 'SEC-01.1'));
+    });
+
+    it('C1 with a certificate about to expire: SEC-01.1 FAIL blocks the release', { skip: NO_OPENSSL }, async () => {
+      const port = await httpsSite({}, { short: true });
+      const { execution } = await scan(['--live', '--site-url', `https://localhost:${port}/`, '--live-ca', PKI.caPath], { level: 'C1' });
+      assert.strictEqual(sec011(execution).status, 'FAIL');
+      assert.strictEqual(execution.gate_decision.gate_state, 'BLOCKED');
+      assert.ok(blockers(execution).some(b => b.type === 'REQUIRED_CONTROL_FAILED' && b.code === 'SEC-01.1'));
+    });
+
+    it('C1 with an untrusted certificate: SEC-01.1 FAIL blocks the release', { skip: NO_OPENSSL }, async () => {
+      const port = await httpsSite();
+      const { execution } = await scan(['--live', '--site-url', `https://localhost:${port}/`], { level: 'C1' });
+      assert.strictEqual(sec011(execution).status, 'FAIL');
+      assert.strictEqual(execution.gate_decision.gate_state, 'BLOCKED');
+    });
+  });
 
   describe('1. Probe verdicts (local servers)', () => {
     it('good site => TLS, headers, caching, compression, h2 and 404 handling PASS; observation hash binds', { skip: NO_OPENSSL }, async () => {
