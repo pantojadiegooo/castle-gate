@@ -77,7 +77,21 @@ const EXPLAIN = Object.freeze({
   'domain-contact-changed': ['Cambiaron los datos de contacto del dueño del dominio.', 'Confirmamos contigo que fue un cambio autorizado.'],
   'domain-renewed': ['Tu dominio se renovó.', 'Registrado en el historial.'],
   'mx-changed': ['Cambiaron los servidores que reciben el correo de tu dominio.', 'Confirmamos con quien administra el correo; podría desviarse tu correo.'],
-  'email-security-drift': ['Cambió una protección del correo de tu dominio (SPF, DMARC, DKIM o MTA-STS).', 'Confirmamos el cambio; sin estas protecciones otros pueden enviar correos haciéndose pasar por ti.']
+  'email-security-drift': ['Cambió una protección del correo de tu dominio (SPF, DMARC, DKIM o MTA-STS).', 'Confirmamos el cambio; sin estas protecciones otros pueden enviar correos haciéndose pasar por ti.'],
+  'email-auth-weakened': ['Se debilitó la protección de tu correo: ahora es más fácil que alguien mande correos falsos a nombre de tu dominio.', 'Prioridad: confirmamos con quien administra el correo y preparamos regresar la configuración más segura.'],
+  'email-spf-weak': ['La lista de servidores autorizados para mandar correo con tu dominio (SPF) falta, está mal escrita o deja pasar a cualquiera.', 'Preparamos la corrección del registro SPF para que solo tus servicios de correo puedan enviar a tu nombre.'],
+  'email-dmarc-weak': ['La regla que le dice a Gmail, Outlook y otros qué hacer con correos falsos de tu dominio (DMARC) falta o no está completa.', 'Preparamos activar DMARC paso a paso, revisando los reportes para no bloquear tus correos legítimos.'],
+  'email-dkim-missing': ['No encontramos la firma digital de tus correos (DKIM) en la configuración revisada.', 'Revisamos con tu proveedor de correo y preparamos publicar la firma.'],
+  'email-transport-posture': ['Los correos que recibes podrían viajar sin cifrado, o no recibirías avisos si falla el cifrado.', 'Recomendamos activar MTA-STS y los reportes TLS; es una mejora, no una emergencia.'],
+  'email-null-mail-recommended': ['Tu dominio no usa correo, pero no está cerrado: alguien podría mandar correos falsos con él.', 'Recomendamos publicar dos registros sencillos que avisan que este dominio nunca envía correo.'],
+  'lookalike-domain': ['Alguien registró un dominio que se parece mucho al tuyo y ya está activo: podría usarse para engañar a tus clientes.', 'Revisamos quién lo registró y, si imita tu marca, preparamos el reporte al registrador y un aviso para tu equipo y clientes.'],
+  'blocklist-cleared': ['Tu sitio ya no aparece en la lista de sitios peligrosos donde estaba.', 'Seguimos revisándolo a diario para que no vuelva a aparecer.'],
+  'third-party-script-changed': ['Cambió el contenido de un programa de otra empresa que se carga en tu sitio (por ejemplo un chat, analítica o pagos).', 'Comparamos la versión nueva con la del proveedor; si no se explica, preparamos quitarlo e investigamos.'],
+  'breach-exposure-new': ['Cuentas de correo de tu empresa aparecen en una filtración de datos nueva (solo sabemos cuántas, nunca cuáles).', 'Recomendamos que esas personas cambien su contraseña y activen la verificación en dos pasos; tú ves el detalle en tu panel de HIBP.'],
+  'backup-missing': ['No encontramos uno de tus respaldos.', 'Prioridad máxima: revisamos la tarea de respaldo; sin respaldo no se puede recuperar el sitio.'],
+  'backup-stale': ['Uno de tus respaldos es viejo: la copia más reciente no se hizo a tiempo.', 'Revisamos por qué no corrió la tarea programada.'],
+  'backup-corrupt': ['Uno de tus respaldos está dañado o no coincide con su huella registrada.', 'Prioridad máxima: preparamos un respaldo nuevo e investigamos qué lo dañó.'],
+  'backup-restore-failed': ['Probamos restaurar uno de tus respaldos y no funcionó.', 'Prioridad máxima: un respaldo que no se puede restaurar no sirve; preparamos uno nuevo y repetimos la prueba.']
 });
 
 const GENERIC = {

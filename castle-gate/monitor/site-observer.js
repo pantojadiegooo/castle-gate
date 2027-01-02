@@ -20,6 +20,8 @@ const { bodyMarker, providerFor } = require('./takeover-fingerprints');
 const { observeTlsHosts, observeTlsEdges } = require('./tls-watch');
 const { observeSecurityTxt } = require('./security-txt');
 const { observeExposedFiles } = require('./exposed-files');
+const { blocklistProviderSet, runBlocklists } = require('./providers');
+const { apexOf } = require('./tls-watch');
 
 const I = live.internals;
 const OBS_SCHEMA = 'castle-gate/monitor-observation/v1';
@@ -41,9 +43,22 @@ const DEFAULT_CONFIG = Object.freeze({
   tls_all_hosts: false,
   tls_each_ip: false,
   check_security_txt: false,
-  check_exposed_files: false
+  check_exposed_files: false,
+  // Guard modules (docs/MONITOR.md). All OFF by default; each is bounded and fail-closed.
+  check_urlhaus: false, // abuse.ch URLhaus lookup (env CASTLE_GATE_URLHAUS_AUTH_KEY)
+  hash_third_party_scripts: false, // hash up to 10 third-party scripts (2 MB each) and alert on content change
+  expected_rotation: {}, // {script-url-or-origin: why} vendors that rotate builds => LOW instead of HIGH
+  check_lookalikes: false, // look-alike / phishing domains (DNS via the run's resolver)
+  lookalike_domain: null, // protected registrable domain (default: registrable domain of the site host)
+  lookalike_max_lookups: 60,
+  lookalike_allowlist: [], // the owner's own defensive registrations (never queried, never alerted)
+  lookalike_fetch_pages: false, // GET the home page of live look-alikes (max 5) to look for the brand
+  check_breaches: false, // breach exposure of the client's e-mail domains (env CASTLE_GATE_HIBP_API_KEY)
+  authorized_breach_domains: [] // the ONLY domains the breach watch may query (verified by the owner at HIBP)
 });
-const BOOLEAN_KEYS = ['tls_all_hosts', 'tls_each_ip', 'check_security_txt', 'check_exposed_files'];
+const BOOLEAN_KEYS = ['tls_all_hosts', 'tls_each_ip', 'check_security_txt', 'check_exposed_files', 'check_urlhaus', 'hash_third_party_scripts', 'check_lookalikes', 'lookalike_fetch_pages', 'check_breaches'];
+const DOMAIN_NAME_RE = /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$/;
+const TP_SCRIPT_MAX = 10;
 
 function normalizeConfig(cfg = {}) {
   const c = { ...DEFAULT_CONFIG, ...(cfg || {}) };
@@ -58,6 +73,14 @@ function normalizeConfig(cfg = {}) {
   for (const s of c.subdomains) if (!/^[a-z0-9]([a-z0-9-]{0,62}\.)+[a-z]{2,63}$/i.test(s)) throw new Error(`invalid subdomain "${s}"`);
   for (const k of BOOLEAN_KEYS) if (typeof c[k] !== 'boolean') throw new Error(`${k} must be true or false`);
   if (typeof c.script_justifications !== 'object' || Array.isArray(c.script_justifications)) throw new Error('script_justifications must be an object {url-or-origin: justification}');
+  if (!c.expected_rotation || typeof c.expected_rotation !== 'object' || Array.isArray(c.expected_rotation) || Object.values(c.expected_rotation).some(v => typeof v !== 'string')) throw new Error('expected_rotation must be an object {script-url-or-origin: reason}');
+  if (c.lookalike_domain !== null && (typeof c.lookalike_domain !== 'string' || !DOMAIN_NAME_RE.test(c.lookalike_domain.toLowerCase()))) throw new Error('lookalike_domain must be a DNS name or null');
+  if (!Number.isInteger(c.lookalike_max_lookups) || c.lookalike_max_lookups < 1 || c.lookalike_max_lookups > 400) throw new Error('lookalike_max_lookups must be an integer 1..400');
+  for (const k of ['lookalike_allowlist', 'authorized_breach_domains']) {
+    if (!Array.isArray(c[k]) || c[k].some(x => typeof x !== 'string' || !DOMAIN_NAME_RE.test(x.toLowerCase()))) throw new Error(`${k} must be an array of DNS names`);
+    c[k] = Array.from(new Set(c[k].map(x => x.toLowerCase())));
+  }
+  if (c.authorized_breach_domains.length > 5) throw new Error('authorized_breach_domains: at most 5 domains');
   return c;
 }
 
@@ -86,6 +109,18 @@ function digestAll(body) {
 }
 
 function trimControl(c) { return c ? { status: c.status, details: String(c.details || '').slice(0, 600) } : null; }
+
+/** URLs sent to the blocklist providers: home + watched pages + apex and www. of the public domain (max 20). */
+function blocklistUrls(ctx, pages) {
+  const urls = [ctx.site.href].concat(pages.map(p => p.url));
+  const host = ctx.hostname;
+  if (DOMAIN_NAME_RE.test(host)) {
+    const apex = apexOf(host);
+    const port = ctx.site.port ? `:${ctx.site.port}` : '';
+    urls.push(`https://${apex}${port}/`, `https://www.${apex}${port}/`);
+  }
+  return Array.from(new Set(urls)).slice(0, 20);
+}
 
 /**
  * @param {Object} opts { siteUrl, config, ca, httpPort, now, version, maxRequests, totalTimeoutMs,
@@ -199,13 +234,19 @@ async function observeSite(opts) {
     list.sort((a, b) => prio(a) - prio(b) || a.url.localeCompare(b.url));
     const children = new Map();
     let fetchedCount = 0;
+    let tpFetched = 0;
     for (const w of list) {
       const rec = { url: w.url, kind: w.kind, origin: w.origin, same_origin: w.same_origin, pages: Array.from(w.pages).sort(), integrity: Array.from(w.integrity).sort(), fetched: false };
       resources.push(rec);
       if (w.protocol === 'http:') { rec.error = 'loaded over plain http (mixed content)'; continue; }
       if (w.protocol !== 'https:') { rec.error = `unsupported scheme ${w.protocol}`; continue; }
-      if (fetchedCount >= config.max_resources) { rec.error = `not fetched: max_resources (${config.max_resources}) reached`; continue; }
-      fetchedCount++;
+      // hash_third_party_scripts: up to TP_SCRIPT_MAX third-party scripts get their own allowance
+      // (still inside the shared request budget/deadline), so max_resources cannot starve them.
+      const tpScript = config.hash_third_party_scripts && w.kind === 'script' && !w.same_origin;
+      if (tpScript && tpFetched < TP_SCRIPT_MAX) tpFetched++;
+      else if (tpScript) { rec.error = `not fetched: hash_third_party_scripts cap (${TP_SCRIPT_MAX}) reached`; continue; }
+      else if (fetchedCount >= config.max_resources) { rec.error = `not fetched: max_resources (${config.max_resources}) reached`; continue; }
+      else fetchedCount++;
       let c = ctx;
       if (!w.same_origin) { if (!children.has(w.origin)) children.set(w.origin, childContext(ctx, w.origin, opts)); c = children.get(w.origin); }
       const u = new URL(w.url);
@@ -259,6 +300,19 @@ async function observeSite(opts) {
     else { extra.exposed_files = { status: 'UNEXECUTED', reason: untrusted, checks: [] }; coverage.exposed_files = untrusted; }
   }
 
+  // Third-party script content hashes (opt-in; computed from the resource pass above, never executed).
+  if (config.hash_third_party_scripts) {
+    if (!tlsTrusted) { extra.third_party_scripts = { status: 'UNEXECUTED', reason: untrusted, scripts: [] }; coverage.third_party_scripts = untrusted; }
+    else {
+      const tp = resources.filter(r => r.kind === 'script' && !r.same_origin && r.origin);
+      const scripts = tp.map(r => ({ src: r.url, origin: r.origin, pages: r.pages, fetched: r.fetched, sha256: r.sha256 || null, sha384: r.sha384 || null, bytes: r.bytes || null, error: r.error || null }));
+      const hashed = scripts.filter(x => x.fetched).length;
+      const status = !tp.length || hashed === tp.length ? 'OBSERVED' : (hashed ? 'PARTIAL' : 'UNEXECUTED');
+      extra.third_party_scripts = { status, total: tp.length, hashed, max_scripts: TP_SCRIPT_MAX, max_bytes: live.internals.MAX_BODY_BYTES, digest_encoding: 'base64', scripts };
+      coverage.third_party_scripts = !tp.length ? 'N/A: no third-party scripts' : `${status === 'OBSERVED' ? 'EXECUTED' : status} (${hashed}/${tp.length} hashed)`;
+    }
+  }
+
   // Certificate Transparency (pluggable)
   let ct = { status: 'UNEXECUTED', reason: 'no CT provider configured (--ct crtsh | --ct-fixture <file>)' };
   if (opts.ctProvider && !skip.has('ct')) {
@@ -267,15 +321,15 @@ async function observeSite(opts) {
   coverage.certificate_transparency = ct.status === 'OBSERVED' ? `EXECUTED (${ct.provider})` : `UNEXECUTED: ${ct.reason}`;
 
   // Blocklists (pluggable, key via env)
-  let blocklist = { status: 'UNEXECUTED', reason: 'no blocklist provider (set CASTLE_GATE_WEB_RISK_API_KEY or CASTLE_GATE_SAFE_BROWSING_API_KEY, or --blocklist-fixture)' };
-  if (opts.blocklistProvider && !skip.has('blocklist')) {
-    try {
-      const urls = Array.from(new Set([ctx.site.href].concat(pages.map(p => p.url))));
-      const r = await opts.blocklistProvider.check(urls);
-      blocklist = { status: 'OBSERVED', provider: opts.blocklistProvider.name, checked: urls.length, matches: r.matches || [] };
-    } catch (e) { blocklist = { status: 'UNEXECUTED', provider: opts.blocklistProvider.name, reason: String(e.message).slice(0, 200) }; }
+  // Several URLs (home, every watched page, the apex and its www.) against every configured provider;
+  // each provider's own status is recorded (a provider without its key is UNEXECUTED, never PASS).
+  let blocklist;
+  if (skip.has('blocklist')) blocklist = { status: 'UNEXECUTED', reason: 'skipped by operator (--skip blocklist)', providers: [], matches: [] };
+  else {
+    const set = blocklistProviderSet({ explicit: opts.blocklistProvider || null, config, env: opts.env || {}, urlhausTransport: opts.urlhausTransport || null });
+    blocklist = await runBlocklists(set, blocklistUrls(ctx, pages));
   }
-  coverage.blocklist = blocklist.status === 'OBSERVED' ? `EXECUTED (${blocklist.provider})` : `UNEXECUTED: ${blocklist.reason}`;
+  coverage.blocklist = blocklist.status === 'OBSERVED' ? `EXECUTED (${blocklist.provider})` : blocklist.status === 'PARTIAL' ? `PARTIAL (${blocklist.provider}); ${blocklist.reason}` : `UNEXECUTED: ${blocklist.reason}`;
 
   // PCI DSS 6.4.3-style script inventory (every script seen, with operator justification if given).
   const inventory = [];
@@ -321,4 +375,4 @@ async function observeSite(opts) {
   };
 }
 
-module.exports = { observeSite, normalizeConfig, parseSri, DEFAULT_CONFIG, OBS_SCHEMA, DEFAULT_MAX_REQUESTS };
+module.exports = { observeSite, normalizeConfig, parseSri, blocklistUrls, DEFAULT_CONFIG, OBS_SCHEMA, DEFAULT_MAX_REQUESTS, TP_SCRIPT_MAX };

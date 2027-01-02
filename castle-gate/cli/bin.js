@@ -14,7 +14,7 @@
  *   key-backup     Encrypts and backs up an Ed25519 private key using AES-256-GCM.
  *   key-restore    Restores an Ed25519 private key from an encrypted backup envelope.
  *   attest         Signs a manual-review attestation for a manual-eligible CQS control.
- *   monitor        Continuous production monitoring (baseline|run|vulns|verify|remediate; see monitor-cmd.js).
+ *   monitor        Continuous production monitoring (baseline|run|vulns|verify|remediate|backups; see monitor-cmd.js).
  *   version        Displays engine and frozen specification metadata.
  *   help           Displays usage and command syntax.
  *
@@ -208,7 +208,7 @@ Manual Review Attestations (attest):
   The output file is a JSON array; an existing attestations file is appended to.
 
 Continuous Production Monitoring (monitor):
-  castle-gate monitor baseline|run|vulns|verify|remediate ...   (castle-gate monitor help)
+  castle-gate monitor baseline|run|vulns|verify|remediate|backups ...   (castle-gate monitor help)
 `;
 
 function printUsage(stream = process.stdout) {

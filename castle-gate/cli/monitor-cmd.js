@@ -14,6 +14,9 @@
  *   monitor verify    --state-dir <dir> --pubkey <operator-public.pem> [--stream <name>] [--expect-head <sha256>]
  *   monitor remediate --repo <local clone> --advisory <id> --intel <osv-dir|osv-api> --level <C1..C6>
  *                     [--out <dir>] [--allow-npm] [--kev <file>] [--epss <file>]
+ *   monitor backups   --manifest <backup-manifest.json> [--manifest-pubkey <operator-public.pem>]
+ *                     [--state-dir <dir> --key <operator-private.pem> [--stream <name>]] [--alerts-out <file>]
+ *                     (exists / fresh / sha256 / restore test in a temp dir; local files only)
  * Common: [--ca <pem>] [--http-port <n>] [--dns-server <ip>]... [--skip http|dns|ct|blocklist]...
  *         [--max-requests <n>] [--json]
  *
@@ -38,6 +41,7 @@ const SUBS = {
   vulns: ['sbom', 'intel', 'kev', 'epss', 'stateDir', 'key', 'siteUrl', 'stream', 'notifyWebhook', 'notifyMinSeverity', 'alertsOut', 'json', 'osvApiUrl'],
   verify: ['stateDir', 'pubkey', 'stream', 'expectHead', 'json'],
   remediate: ['repo', 'advisory', 'intel', 'level', 'out', 'allowNpm', 'kev', 'epss', 'json', 'osvApiUrl'],
+  backups: ['manifest', 'manifestPubkey', 'stateDir', 'key', 'stream', 'alertsOut', 'json', 'notifyWebhook', 'notifyMinSeverity'],
   help: []
 };
 const REQUIRED = {
@@ -46,6 +50,7 @@ const REQUIRED = {
   vulns: ['sbom', 'intel', 'stateDir', 'key'],
   verify: ['stateDir', 'pubkey'],
   remediate: ['repo', 'advisory', 'intel', 'level'],
+  backups: ['manifest'],
   help: []
 };
 const FLAGS = {
@@ -58,6 +63,7 @@ const FLAGS = {
   '--notify-webhook': ['notifyWebhook', 'string'], '--notify-min-severity': ['notifyMinSeverity', 'string'], '--alerts-out': ['alertsOut', 'string'],
   '--stream': ['stream', 'string'], '--expect-head': ['expectHead', 'string'], '--repo': ['repo', 'string'], '--advisory': ['advisory', 'string'],
   '--level': ['level', 'string'], '--allow-npm': ['allowNpm', 'bool'], '--osv-api-url': ['osvApiUrl', 'string'],
+  '--manifest': ['manifest', 'string'], '--manifest-pubkey': ['manifestPubkey', 'string'],
   '--rdap': ['rdap', 'bool'], '--rdap-fixture': ['rdapFixture', 'string'], '--rdap-domain': ['rdapDomain', 'string'], '--dkim-selector': ['dkimSelector', 'list'], '--rdap-accept': ['rdapAccept', 'bool']
 };
 const SKIPPABLE = new Set(['http', 'dns', 'ct', 'blocklist']);
@@ -102,6 +108,8 @@ function parse(argv) {
     if (!u || u.protocol !== 'https:' || u.username || u.password || !u.hostname) out.errors.push(`--site-url must be an absolute https:// URL without credentials (got "${out.v.siteUrl}").`);
   }
   if (out.sub === 'vulns' && out.v.siteUrl && out.v.stream) out.errors.push('--site-url and --stream are mutually exclusive.');
+  if (out.sub === 'backups' && (!!out.v.stateDir !== !!out.v.key)) out.errors.push('monitor backups: --state-dir and --key go together (signed history of the backup checks).');
+  if (out.sub === 'backups' && out.v.stream && !out.v.stateDir) out.errors.push('--stream requires --state-dir.');
   if (out.v.rdap && out.v.rdapFixture) out.errors.push('--rdap and --rdap-fixture are mutually exclusive.');
   if ((out.v.rdapDomain || out.v.dkimSelector || out.v.rdapAccept) && !out.v.rdap && !out.v.rdapFixture) out.errors.push('--rdap-domain/--dkim-selector/--rdap-accept require --rdap or --rdap-fixture.');
   if (out.v.osvApiUrl && !/^(https:\/\/|http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\/?)/.test(out.v.osvApiUrl)) out.errors.push('--osv-api-url must be https:// (http only for loopback).');
@@ -125,7 +133,8 @@ function publicKey(p) {
 }
 
 function commonOpts(v) {
-  const o = { version: undefined };
+  // Env keys (Web Risk / Safe Browsing / URLhaus / HIBP) are read by the CLI only; library callers pass opts.env.
+  const o = { version: undefined, env: process.env };
   if (v.ca) o.ca = live.internals.readLiveCa(v.ca);
   if (v.httpPort) o.httpPort = v.httpPort;
   if (v.dnsServer) o.dnsServers = v.dnsServer;
@@ -188,6 +197,29 @@ async function runMonitorCli(argv) {
       return res.exitCode;
     }
 
+    if (p.sub === 'backups') {
+      const res = monitor.backupCheck.runBackupCheck({ manifestPath: v.manifest, publicKeyPem: v.manifestPubkey ? publicKey(v.manifestPubkey) : null });
+      let alerts = res.alerts; let resolved = []; let entry = null; const stream = v.stream || 'backups';
+      if (v.stateDir) {
+        const key = privateKey(v.key);
+        const previous = monitor.history.loadVerifiedEntries(v.stateDir, stream, monitor.history.publicPemOf(key.privateKeyPem)).filter(e => e.kind === 'backup-check');
+        const nowIso = res.observation.checked_at;
+        alerts = monitor.alerts.annotate(res.alerts, previous, stream, nowIso);
+        resolved = monitor.alerts.resolvedSince(alerts, previous);
+        entry = monitor.history.appendEntry(v.stateDir, stream, { kind: 'backup-check', observation: { ...res.observation, resolved_alerts: resolved }, alerts }, key.privateKeyPem);
+      }
+      const notifier = v.notifyWebhook ? monitor.alerts.createWebhookNotifier(v.notifyWebhook, { minSeverity: (v.notifyMinSeverity || 'MEDIUM').toUpperCase(), secret: process.env.CASTLE_GATE_WEBHOOK_SECRET || null }) : null;
+      const notification = notifier && entry ? await notifier.notify(stream, alerts) : { delivered: false, reason: notifier ? 'notifications need --state-dir (new/escalated status comes from the signed history)' : 'no notifier configured (opt-in --notify-webhook)' };
+      if (v.alertsOut) monitor.writeAlertsFile(v.alertsOut, { schema: 'castle-gate/monitor-alerts/v1', stream, entry_seq: entry ? entry.seq : null, entry_sha256: entry ? entry.entry_sha256 : null, generated_at: res.observation.checked_at, alerts, resolved });
+      if (v.json) process.stdout.write(JSON.stringify({ stream, entry: entry ? { seq: entry.seq, entry_sha256: entry.entry_sha256 } : null, result: res.observation, alerts, resolved, notification }, null, 2) + '\n');
+      else {
+        for (const b of res.observation.backups) console.log(`[BACKUPS] ${b.status.padEnd(10)} ${b.name} (${b.kind})${b.reasons.length ? ` — ${b.reasons.join('; ')}` : ''}`);
+        console.log(`[BACKUPS] manifest ${res.observation.manifest_signed ? 'signature verified' : (res.observation.manifest_signature_present ? 'signed but NOT verified (pass --manifest-pubkey)' : 'unsigned')}; ${alerts.length} alert(s).${entry ? ` Signed history ${stream} #${entry.seq} ${entry.entry_sha256}.` : ''}`);
+        for (const a of alerts) console.log(JSON.stringify({ severity: a.severity, type: a.type, title: a.title }));
+      }
+      return monitor.exitCodeFor(alerts);
+    }
+
     const key = privateKey(v.key);
     const common = commonOpts(v);
 
@@ -240,6 +272,7 @@ async function runMonitorCli(argv) {
   } catch (e) {
     if (e && e.code === 'HISTORY_INVALID') { console.error(`[MONITOR SECURITY] ${e.message}. Nothing was appended. Investigate the state directory (castle-gate monitor verify).`); return 1; }
     if (e instanceof BaselineError) { console.error(`[MONITOR SECURITY] ${e.message}`); return 1; }
+    if (e instanceof monitor.backupCheck.BackupCheckError && /signature|key_id|not signed/.test(e.message)) { console.error(`[MONITOR SECURITY] ${e.message}`); return 1; }
     return err(e && e.message ? e.message : String(e));
   }
 }

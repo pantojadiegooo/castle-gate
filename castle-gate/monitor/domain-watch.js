@@ -9,7 +9,9 @@
  *     creation / expiry / last-changed dates, and a FINGERPRINT (never the personal data) of the
  *     registrant / admin / tech contacts when the registry does not redact them;
  *   - the e-mail security records: MX, SPF, DMARC, DKIM (operator-listed selectors), MTA-STS
- *     (TXT + policy mode, RFC 8461) and TLS-RPT (RFC 8460).
+ *     (TXT + policy mode, RFC 8461) and TLS-RPT (RFC 8460), plus the recursive SPF lookup count
+ *     and a posture grade (email-auth.js: email-spf-weak, email-dmarc-weak, email-dkim-missing,
+ *     email-transport-posture, email-null-mail-recommended, email-auth-weakened).
  *
  * Reference ("accepted") state: the latest verified history entry whose domain observation is
  * marked accepted. The first observation is accepted on first use (TOFU, stated in the entry);
@@ -30,6 +32,7 @@ const crypto = require('crypto');
 const { makeAlert } = require('./alerts');
 const { getJson } = require('./intel');
 const { makeResolver } = require('./dns-checks');
+const emailAuth = require('./email-auth');
 
 const DOMAIN_SCHEMA = 'castle-gate/domain-watch/v1';
 const IANA_DNS_BOOTSTRAP = 'https://data.iana.org/rdap/dns.json';
@@ -290,7 +293,12 @@ async function snapshotEmail(domain, resolver, provider, selectors) {
     TLS_RPT: tlsrpt === null ? null : tlsrpt.filter(t => /^v=TLSRPTv1\b/i.test(t))
   };
   const anyNull = ['MX', 'SPF', 'DMARC', 'MTA_STS', 'TLS_RPT'].some(k => records[k] === null) || Object.values(dkim).some(v => v === null);
-  return { status: anyNull && errors.length ? 'PARTIAL' : 'OBSERVED', records, errors: errors.slice(0, 20) };
+  // Recursive SPF lookup count (RFC 7208 §4.6.4), bounded by email-auth MAX_SPF_QUERIES TXT queries.
+  let spfAnalysis = null;
+  if (records.SPF && records.SPF.length === 1) {
+    try { spfAnalysis = await emailAuth.countSpfLookups(records.SPF[0], resolver); } catch (e) { spfAnalysis = { count: null, complete: false, exceeded: false, unresolved: [], error: String(e.message).slice(0, 120) }; }
+  }
+  return { status: anyNull && errors.length ? 'PARTIAL' : 'OBSERVED', records, spf_analysis: spfAnalysis, errors: errors.slice(0, 20) };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -326,6 +334,7 @@ async function observeDomain(opts) {
   const resolver = opts.resolver || provider.resolver || makeResolver(opts.dnsServers);
   let email;
   try { email = await snapshotEmail(domain, resolver, provider, selectors); } catch (e) { email = { status: 'UNEXECUTED', reason: String(e.message).slice(0, 200), records: null, errors: [] }; }
+  email.grade = emailAuth.gradeEmail(email, selectors);
   return { schema: DOMAIN_SCHEMA, domain, provider: provider.name || null, dkim_selectors: selectors, observed_at: observedAt, finished_at: new Date(now()).toISOString(), rdap, email };
 }
 
@@ -399,6 +408,11 @@ function evaluateDomainWatch(ref, cur, nowMs) {
     }
     const pb = er.MTA_STS_POLICY; const pc = e.records.MTA_STS_POLICY;
     if (pb && pc && pb.mode === 'enforce' && pc.mode !== 'enforce') rec('MTA-STS policy', 'HIGH', `MTA-STS mode downgraded enforce -> ${pc.mode}`, { added: [String(pc.mode)], removed: ['enforce'] });
+  }
+  // E-mail authentication grading (castle-gate/monitor/email-auth.js): posture every run, weakening vs the accepted state.
+  if (e && e.records) {
+    emailAuth.postureAlerts(D, e.grade || emailAuth.gradeEmail(e, cur.dkim_selectors || []), add);
+    if (er) emailAuth.weakenedAlerts(D, er, e.records, add);
   }
   return { alerts, drift };
 }

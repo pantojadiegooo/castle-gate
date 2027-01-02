@@ -83,10 +83,27 @@ jobs:
         #   "tls_all_hosts": true,        # certificate of apex, www. and every subdomain
         #   "tls_each_ip": true,          # certificate of every A/AAAA edge of the site host
         #   "check_security_txt": true,   # RFC 9116 /.well-known/security.txt
-        #   "check_exposed_files": true   # .env, .git/HEAD, backups... (content signatures only)
+        #   "check_exposed_files": true,  # .env, .git/HEAD, backups... (content signatures only)
+        # Guard modules (docs/MONITOR.md "Guard modules"), also off by default:
+        #   "hash_third_party_scripts": true,              # hash up to 10 vendor scripts, alert on content change
+        #   "expected_rotation": { "https://cdn.vendor.example": "daily builds" },   # => LOW instead of HIGH
+        #   "check_urlhaus": true,                         # needs CASTLE_GATE_URLHAUS_AUTH_KEY (transport TODO)
+        #   "check_lookalikes": true, "lookalike_max_lookups": 60, "lookalike_allowlist": [],
+        #   "check_breaches": true, "authorized_breach_domains": ["cliente.com.mx"]   # needs CASTLE_GATE_HIBP_API_KEY
+        # E-mail grading (SPF/DMARC/DKIM/MTA-STS) runs with --rdap (add --dkim-selector <s> for DKIM).
         # Blocklist check runs only if one of these secrets exists (otherwise UNEXECUTED, never PASS):
         # env:
-        #   CASTLE_GATE_WEB_RISK_API_KEY: ${{ secrets.CASTLE_GATE_WEB_RISK_API_KEY }}
+        #   CASTLE_GATE_WEB_RISK_API_KEY: ${{ secrets.CASTLE_GATE_WEB_RISK_API_KEY }}      # commercial use
+        #   CASTLE_GATE_URLHAUS_AUTH_KEY: ${{ secrets.CASTLE_GATE_URLHAUS_AUTH_KEY }}      # only with check_urlhaus
+        #   CASTLE_GATE_HIBP_API_KEY: ${{ secrets.CASTLE_GATE_HIBP_API_KEY }}              # only with check_breaches
+
+      # Backup verification (local files listed in an operator manifest; no cloud download here):
+      # - name: Verify backups
+      #   run: |
+      #     npx castle-gate monitor backups --manifest .castle-monitor/backups.json \
+      #       --manifest-pubkey .castle-monitor/operator-public.pem \
+      #       --state-dir .castle-monitor/state --key "$RUNNER_TEMP/operator-private.pem" \
+      #       --alerts-out .castle-monitor/backup-alerts.json
 
       # operator-public.pem is the PUBLIC half of the operator key, committed next to the baseline.
       - name: Verify the signed history

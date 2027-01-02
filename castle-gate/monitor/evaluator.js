@@ -186,6 +186,7 @@ function evaluate(base, cur, opts = {}) {
   }
 
   // ---- Sub-resource integrity & content pinning ---------------------------------------------
+  const tpWatched = !!(cur.third_party_scripts && cur.config && cur.config.hash_third_party_scripts);
   for (const r of cur.resources || []) {
     const pay = r.pages.some(p => (base.config.payment_paths || []).includes(p));
     if (/^http:/i.test(r.url)) { add({ type: 'mixed-content', severity: 'HIGH', subject: r.url, title: `${r.kind} ${r.url} is loaded over plain http`, evidence: r }); continue; }
@@ -196,10 +197,14 @@ function evaluate(base, cur, opts = {}) {
     }
     if (r.integrity.length && !r.cors_mode_ok) add({ type: 'sri-cors', severity: 'LOW', subject: r.url, title: `${r.url} has SRI but no CORS header: browsers will refuse it`, evidence: { url: r.url } });
     const b = bResources.get(r.url);
+    if (tpWatched && r.kind === 'script' && !r.same_origin) continue; // third-party-script-changed below (hash_third_party_scripts)
     if (b && b.fetched && b.sha256 !== r.sha256 && !(r.sri || []).some(s => s.match)) {
       add({ type: 'resource-content-changed', severity: pay ? 'HIGH' : (r.same_origin ? 'MEDIUM' : 'MEDIUM'), subject: r.url, title: `Content of ${r.same_origin ? 'same-origin' : 'third-party'} ${r.kind} ${r.url} changed since the baseline (no SRI pins it)`, evidence: { url: r.url, baseline_sha256: b.sha256, current_sha256: r.sha256, bytes_before: b.bytes, bytes_now: r.bytes }, standards: PCI, action: 'Review the diff of the script; pin third-party scripts with SRI or self-host them.' });
     }
   }
+
+  // ---- Third-party script content (opt-in hash_third_party_scripts) ----------------------------
+  evaluateThirdPartyScripts(base, cur, add);
 
   // ---- HTTP redirects of monitored pages to another registrable domain -------------------------
   if (Array.isArray(cur.redirects)) {
@@ -268,11 +273,77 @@ function evaluate(base, cur, opts = {}) {
   }
 
   // ---- Blocklists -------------------------------------------------------------------------------
-  if (cur.blocklist && cur.blocklist.status === 'OBSERVED') {
-    for (const m of cur.blocklist.matches) add({ type: 'blocklisted', severity: 'CRITICAL', subject: m.url, title: `${m.url} is listed by ${cur.blocklist.provider} (${m.threat})`, evidence: m, action: 'Clean the site, then request a review with the blocklist operator.' });
-  }
+  evaluateBlocklists(base, cur, add, opts.previousBlocklist || null);
 
   return alerts;
 }
 
-module.exports = { evaluate, EXPIRY_TIERS, CONTROL_COVERED_BY };
+/**
+ * Blocklists: `blocklisted` CRITICAL per listed URL (all providers that list it in one alert);
+ * `blocklist-cleared` INFO when a URL listed in the previous run (or at baseline) is no longer
+ * listed by a provider that DID run this time and checked that URL (an UNEXECUTED provider never
+ * "clears" anything).
+ */
+function evaluateBlocklists(base, cur, add, previous) {
+  const bl = cur.blocklist;
+  if (!bl || (bl.status !== 'OBSERVED' && bl.status !== 'PARTIAL')) return;
+  const byUrl = new Map();
+  for (const m of bl.matches || []) {
+    const e = byUrl.get(m.url) || { url: m.url, providers: [], threats: [] };
+    const prov = m.provider || bl.provider;
+    if (!e.providers.includes(prov)) e.providers.push(prov);
+    if (!e.threats.includes(m.threat)) e.threats.push(m.threat);
+    byUrl.set(m.url, e);
+  }
+  for (const e of byUrl.values()) add({ type: 'blocklisted', severity: 'CRITICAL', subject: e.url, title: `${e.url} is listed by ${e.providers.join(', ')} (${e.threats.join(', ')})`, evidence: e, action: 'Clean the site, then request a review with the blocklist operator.' });
+  const prev = previous || (base.blocklist && (base.blocklist.status === 'OBSERVED' || base.blocklist.status === 'PARTIAL') ? base.blocklist : null);
+  if (!prev || !Array.isArray(prev.matches)) return;
+  const ranNow = new Set((bl.providers || [{ name: bl.provider, status: 'OBSERVED' }]).filter(p => p.status === 'OBSERVED').map(p => p.name));
+  const checked = new Set(bl.urls || []);
+  const nowKeys = new Set((bl.matches || []).map(m => `${m.provider || bl.provider}|${m.url}`));
+  const done = new Set();
+  for (const m of prev.matches) {
+    const prov = m.provider || prev.provider;
+    const k = `${prov}|${m.url}`;
+    if (done.has(k) || nowKeys.has(k) || !ranNow.has(prov) || (checked.size && !checked.has(m.url))) continue;
+    done.add(k);
+    add({ type: 'blocklist-cleared', severity: 'INFO', subject: k, title: `${m.url} is no longer listed by ${prov} (was: ${m.threat})`, evidence: { url: m.url, provider: prov, previous_threat: m.threat }, action: 'Keep the cause fixed; the listing can come back if the site is compromised again.' });
+  }
+}
+
+/** Which expected_rotation entry (exact script URL first, then its origin) covers a src, or null. */
+function rotationFor(config, src) {
+  const rot = (config && config.expected_rotation) || {};
+  if (rot[src]) return { key: src, reason: rot[src] };
+  const o = originOf(src);
+  return o && rot[o] ? { key: o, reason: rot[o] } : null;
+}
+
+/**
+ * `third-party-script-changed`: the content hash of a third-party script differs from the signed
+ * baseline. HIGH; CRITICAL when the script runs on a payment page; LOW when the operator declared
+ * the vendor rotates builds (expected_rotation). A script whose declared SRI still matches is
+ * pinned by the page (the page change itself is alerted elsewhere) and is skipped here.
+ */
+function evaluateThirdPartyScripts(base, cur, add) {
+  const tp = cur.third_party_scripts;
+  if (!tp || !Array.isArray(tp.scripts) || !cur.config || !cur.config.hash_third_party_scripts) return;
+  const before = new Map();
+  for (const r of base.resources || []) if (r.fetched && r.kind === 'script' && !r.same_origin) before.set(r.url, r);
+  for (const s of (base.third_party_scripts && base.third_party_scripts.scripts) || []) if (s.fetched && !before.has(s.src)) before.set(s.src, { sha256: s.sha256, sha384: s.sha384, bytes: s.bytes });
+  const resByUrl = new Map((cur.resources || []).map(r => [r.url, r]));
+  const payPaths = (base.config && base.config.payment_paths) || [];
+  for (const s of tp.scripts) {
+    const b = before.get(s.src);
+    if (!s.fetched || !b || !b.sha256) continue;
+    if (b.sha256 === s.sha256 && (!b.sha384 || !s.sha384 || b.sha384 === s.sha384)) continue;
+    const r = resByUrl.get(s.src);
+    if (r && (r.sri || []).some(x => x.match)) continue;
+    const pay = (s.pages || []).some(p => payPaths.includes(p));
+    const rot = rotationFor(base.config, s.src);
+    const severity = rot ? 'LOW' : (pay ? 'CRITICAL' : 'HIGH');
+    add({ type: 'third-party-script-changed', severity, subject: s.src, title: `Content of third-party script ${s.src} changed since the baseline${pay ? ' (runs on a payment page)' : ''}${rot ? ` — expected rotation: ${rot.reason}` : ''}`, evidence: { src: s.src, origin: s.origin, pages: s.pages, baseline: { sha256: b.sha256, sha384: b.sha384 || null, bytes: b.bytes || null }, current: { sha256: s.sha256, sha384: s.sha384, bytes: s.bytes }, digest_encoding: 'base64', expected_rotation: rot }, standards: PCI.concat(['OWASP Magecart / e-skimming', 'W3C SRI']), action: rot ? 'Vendor declared as rotating builds; spot-check the new build from time to time.' : 'Diff the new script against the vendor\'s published build; if you cannot explain the change, remove the script and investigate. Pin it with SRI or self-host it.' });
+  }
+}
+
+module.exports = { evaluate, evaluateBlocklists, evaluateThirdPartyScripts, EXPIRY_TIERS, CONTROL_COVERED_BY };

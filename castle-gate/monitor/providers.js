@@ -6,7 +6,10 @@
  * Blocklist provider: { name, check(urls) -> Promise<{matches: Array<{url, threat}>}> }
  *   - Google Web Risk (commercial use) with CASTLE_GATE_WEB_RISK_API_KEY,
  *   - Google Safe Browsing v4 Lookup (non-commercial terms) with CASTLE_GATE_SAFE_BROWSING_API_KEY,
- *   - fixtureBlocklistProvider(file) for offline use/tests.
+ *   - fixtureBlocklistProvider(file) for offline use/tests,
+ *   - abuse.ch URLhaus (opt-in, CASTLE_GATE_URLHAUS_AUTH_KEY; transport injected, see urlhausProvider).
+ * blocklistProviderSet() + runBlocklists() check several URLs (home, watched pages, apex, www)
+ * against every configured provider and record each provider's own status.
  * No key / no provider => the check is UNEXECUTED (never PASS). Keys are read from the environment
  * only and are never written to the observation, the history or any log.
  */
@@ -75,6 +78,11 @@ function fixtureCtProvider(file) {
     name: `fixture:${require('path').basename(file)}`,
     async query(domain) {
       const j = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (domain.includes('%')) { // crt.sh-style LIKE pattern (used by the look-alike watch): every entry whose names match
+        const re = new RegExp(`^${domain.split('%').map(x => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`, 'i');
+        const all = Array.isArray(j) ? j : [].concat(...Object.values(j).filter(Array.isArray));
+        return all.map(normalizeCtEntry).filter(e => e.names.some(n => re.test(n)));
+      }
       const list = Array.isArray(j) ? j : (j[domain] || []);
       return list.map(normalizeCtEntry).filter(e => !e.names.length || e.names.some(n => n === domain || n === `*.${domain.split('.').slice(1).join('.')}` || n.endsWith(`.${domain}`) || domain.endsWith(n.replace(/^\*\./, '.'))));
     }
@@ -141,6 +149,85 @@ function fixtureBlocklistProvider(file) {
   };
 }
 
+/**
+ * abuse.ch URLhaus lookup (opt-in: config `check_urlhaus` + env CASTLE_GATE_URLHAUS_AUTH_KEY).
+ * URLhaus requires an Auth-Key header on its API. The exact endpoint and answer shape are NOT
+ * hard-coded here: nothing in this repository pins them, and Castle Gate does not guess a
+ * third-party API. The provider therefore delegates the HTTP exchange to an injected
+ * `transport(url, { authKey }) -> Promise<{ listed: boolean, threat?: string }>`.
+ * TODO(urlhaus): add the online transport once the endpoint/answer shape is confirmed against
+ * abuse.ch's current API documentation (and its terms of use for commercial monitoring).
+ * Without a transport the check throws => UNEXECUTED (never "not listed").
+ */
+function urlhausProvider(authKey, { transport = null, maxUrls = 20 } = {}) {
+  if (!authKey) throw new Error('URLhaus needs CASTLE_GATE_URLHAUS_AUTH_KEY');
+  return {
+    name: 'abuse.ch-urlhaus',
+    async check(urls) {
+      if (typeof transport !== 'function') throw new Error('URLhaus online transport not implemented yet (TODO: confirm the abuse.ch API endpoint); no lookup was made');
+      const matches = [];
+      for (const u of urls.slice(0, maxUrls)) {
+        let r;
+        try { r = await transport(u, { authKey }); } catch (e) { throw new Error(String(e && e.message ? e.message : e).split(authKey).join('<key>').slice(0, 200)); }
+        if (!r || typeof r.listed !== 'boolean') throw new Error('URLhaus transport returned no verdict');
+        if (r.listed) matches.push({ url: u, threat: String(r.threat || 'malware_url').slice(0, 80) });
+      }
+      return { matches, checked: Math.min(urls.length, maxUrls) };
+    }
+  };
+}
+
+/** Offline URLhaus transport from a fixture: { "listed": [{ "url", "threat" }] } (tests / air-gapped). */
+function fixtureUrlhausTransport(source) {
+  const doc = typeof source === 'string' ? JSON.parse(fs.readFileSync(source, 'utf8')) : source;
+  const listed = new Map((doc.listed || []).map(x => [x.url, x.threat || 'malware_download']));
+  return async (url) => (listed.has(url) ? { listed: true, threat: listed.get(url) } : { listed: false });
+}
+
+/**
+ * Every blocklist provider this run should try, each { name, provider | null, reason }. A provider
+ * without its key (or turned off) is kept in the list so the observation records it UNEXECUTED.
+ *   - Google (Web Risk for commercial use, else Safe Browsing v4 Lookup, non-commercial terms):
+ *     the explicit provider (fixture / injected) or the env key.
+ *   - abuse.ch URLhaus: only when config.check_urlhaus is true.
+ */
+function blocklistProviderSet({ explicit = null, config = {}, env = process.env, urlhausTransport = null } = {}) {
+  const set = [];
+  if (explicit) set.push({ name: explicit.name, provider: explicit });
+  else {
+    const g = blocklistFromEnv(env);
+    set.push(g ? { name: g.name, provider: g } : { name: 'google-web-risk|safe-browsing', provider: null, reason: 'no blocklist provider (set CASTLE_GATE_WEB_RISK_API_KEY or CASTLE_GATE_SAFE_BROWSING_API_KEY, or --blocklist-fixture)' });
+  }
+  if (config.check_urlhaus) {
+    const key = env.CASTLE_GATE_URLHAUS_AUTH_KEY;
+    set.push(key ? { name: 'abuse.ch-urlhaus', provider: urlhausProvider(key, { transport: urlhausTransport }) } : { name: 'abuse.ch-urlhaus', provider: null, reason: 'CASTLE_GATE_URLHAUS_AUTH_KEY is not set' });
+  }
+  return set;
+}
+
+/** Run every provider over the same URL list; per-provider status, aggregated matches. */
+async function runBlocklists(set, urls) {
+  const providers = [];
+  const matches = [];
+  for (const p of set) {
+    if (!p.provider) { providers.push({ name: p.name, status: 'UNEXECUTED', reason: p.reason }); continue; }
+    try {
+      const r = await p.provider.check(urls);
+      const m = (r.matches || []).filter(x => x && x.url).map(x => ({ url: String(x.url), threat: String(x.threat || 'LISTED').slice(0, 80), provider: p.provider.name }));
+      providers.push({ name: p.provider.name, status: 'OBSERVED', checked: Number.isInteger(r.checked) ? r.checked : urls.length, matches: m.length });
+      matches.push(...m);
+    } catch (e) { providers.push({ name: p.provider.name, status: 'UNEXECUTED', reason: String(e.message).slice(0, 200) }); }
+  }
+  const ran = providers.filter(p => p.status === 'OBSERVED');
+  const status = !ran.length ? 'UNEXECUTED' : (ran.length < providers.length ? 'PARTIAL' : 'OBSERVED');
+  return {
+    status,
+    provider: ran.map(p => p.name).join('+') || (providers[0] && providers[0].name) || null,
+    reason: !ran.length ? providers.map(p => `${p.name}: ${p.reason}`).join('; ') : (status === 'PARTIAL' ? providers.filter(p => p.status !== 'OBSERVED').map(p => `${p.name}: ${p.reason}`).join('; ') : null),
+    checked: urls.length, urls, providers, matches
+  };
+}
+
 /** Provider from the environment; null when no key (the check is then UNEXECUTED). */
 function blocklistFromEnv(env = process.env) {
   if (env.CASTLE_GATE_WEB_RISK_API_KEY) return webRiskProvider(env.CASTLE_GATE_WEB_RISK_API_KEY);
@@ -148,4 +235,4 @@ function blocklistFromEnv(env = process.env) {
   return null;
 }
 
-module.exports = { crtshProvider, fixtureCtProvider, webRiskProvider, safeBrowsingProvider, fixtureBlocklistProvider, blocklistFromEnv, issuerAuthorizedByCaa, normalizeCtEntry };
+module.exports = { crtshProvider, fixtureCtProvider, webRiskProvider, safeBrowsingProvider, fixtureBlocklistProvider, blocklistFromEnv, urlhausProvider, fixtureUrlhausTransport, blocklistProviderSet, runBlocklists, issuerAuthorizedByCaa, normalizeCtEntry };

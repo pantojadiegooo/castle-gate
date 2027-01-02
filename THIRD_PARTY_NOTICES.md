@@ -46,6 +46,15 @@ SOFTWARE.
 - TruffleHog (AGPL-3.0): no code, detector or regular expression was copied. Castle Gate only shares
   the general, unprotectable idea of keyword-gated detection; its own rules
   (`castle-gate/secrets/rules/castle-rules.js`) are original work.
+- dnstwist (GPL-3.0) and similar typosquatting tools: no code, permutation table or keyboard map was
+  copied. `castle-gate/monitor/lookalikes.js` is an original implementation of the public ideas
+  (omission, repetition, transposition, adjacent-key, homoglyph, bitsquatting, TLD swap); IDN
+  punycode conversion uses Node's built-in `url.domainToASCII`.
+- Tar/zip readers: no third-party archive library is included or copied. The ustar and zip readers
+  in `castle-gate/monitor/backup-check.js` are written from the POSIX pax/ustar format description
+  and PKWARE's APPNOTE.TXT; decompression uses Node's built-in `zlib`.
+- Have I Been Pwned, abuse.ch URLhaus, Google Safe Browsing / Web Risk: only their public API
+  interfaces are called (opt-in, with the operator's own key); none of their data ships with Castle Gate.
 
 
 Castle Gate is distributed under the terms in `LICENSE`. This file credits third-party work that
